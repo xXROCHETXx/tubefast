@@ -50,6 +50,7 @@ pub fn account(get: &Get<'_>) -> Result<Account, String> {
         id: string(&response["items"][0]["id"]),
         name: snippet["title"].as_str().unwrap_or("YouTube account").to_owned(),
         photo: thumbnail(snippet),
+        page: String::new(),
     })
 }
 
@@ -125,6 +126,8 @@ pub fn browse(get: &Get<'_>, id: &str) -> Result<Page, String> {
             title: "Tracks".to_owned(),
             layout: Layout::Tracks,
             items: tracks.iter().filter_map(|v| song(v, true)).collect(),
+            all: None,
+            brief: None,
         }],
         partial: false,
     })

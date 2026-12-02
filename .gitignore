@@ -1,2 +1,4 @@
 /target
 /oauth-client.json
+/vendor/opus-decoder/target/
+/vendor/opus-decoder/Cargo.lock

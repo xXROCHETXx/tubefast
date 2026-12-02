@@ -1,12 +1,11 @@
-use crate::auth;
-use crate::stats::AudioStats;
+use crate::stats::{AudioCodec, AudioStats};
+use crate::{auth, romanize};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::{BufReader, Read};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MUSIC_API: &str = "https://music.youtube.com/youtubei/v1/";
@@ -20,6 +19,7 @@ const LATEST_CLIENTS: &str = "https://raw.githubusercontent.com/yigitbozyaka/tub
 const CLIENTS_BYTES: u64 = 16 * 1024;
 const CLIENTS_RETRY: Duration = Duration::from_secs(10 * 60);
 const WATCH_API: &str = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
+const WEB_VERSION: &str = "2.20260707.00.00";
 const MWEB_VERSION: &str = "2.20260708.05.00";
 const MWEB_CLIENT_ID: &str = "2";
 const MWEB_UA: &str = "Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1,gzip(gfe)";
@@ -42,13 +42,18 @@ const LRCLIB_WAIT: Duration = Duration::from_secs(6);
 const LRCLIB_SOURCE: &str = "Source: lrclib.net";
 const LYRICS_PAUSE: &str = "♪";
 const AAC_ITAG: u64 = 140;
+const OPUS_ITAG: u64 = 251;
 const RELATED_ITEMS: usize = 18;
 const EXPLORE_ORDER: usize = 100;
 const HOME_ORDER: usize = 200;
 const PERSONAL_PAGES: usize = 3;
 const LIKED_SONGS: &str = "VLLM";
-const LIKED_PAGES: usize = 50;
-const SESSION_REJECTED: &str = "YouTube did not accept this sign-in. Sign in again.";
+const TRACK_PAGES: usize = 50;
+const LIBRARY_PAGES: usize = 50;
+const REJECTION_RECHECK_DELAY: Duration = Duration::from_secs(2);
+const REJECTION_CONFIRM_AFTER: Duration = Duration::from_secs(30);
+const REJECTION_STALE_AFTER: Duration = Duration::from_secs(600);
+const SESSION_REJECTED: &str = "Your saved sign-in has probably expired. Sign in again, preferably with browser login.";
 const UNUSED_KEYS: [&str; 14] = [
     "counterpart",
     "menu",
@@ -65,6 +70,15 @@ const UNUSED_KEYS: [&str; 14] = [
     "badges",
     "playerOverlays",
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibrarySource {
+    Playlists,
+    Albums,
+    Artists,
+}
+
+pub type LibraryParts = Vec<(LibrarySource, Option<Vec<Item>>)>;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Item {
@@ -90,6 +104,15 @@ impl Item {
     pub fn key(&self) -> &str {
         if self.is_song() { &self.video_id } else { &self.browse_id }
     }
+
+    pub fn credit(&self) -> &str {
+        let mut parts = self.subtitle.split(" • ");
+        let named = self
+            .artists
+            .first()
+            .and_then(|(name, _)| parts.clone().find(|part| part.contains(name.as_str())));
+        named.or_else(|| parts.next()).unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -100,11 +123,19 @@ pub enum Layout {
     Top,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub browse_id: String,
+    pub params: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Section {
     pub title: String,
     pub layout: Layout,
     pub items: Vec<Item>,
+    pub all: Option<Target>,
+    pub brief: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -131,13 +162,28 @@ pub struct Stream {
     pub len: u64,
     pub duration_ms: u64,
     pub stats: AudioStats,
+    pub opus: bool,
+    pub fallback: Option<Box<Stream>>,
 }
 
 #[derive(Debug, PartialEq)]
 pub struct Lyrics {
     pub lines: Vec<(u64, String)>,
+    pub romanized: Vec<Option<String>>,
     pub synced: bool,
     pub source: String,
+}
+
+impl Lyrics {
+    fn new(lines: Vec<(u64, String)>, synced: bool, source: String) -> Self {
+        let romanized = lines.iter().map(|(_, line)| romanize::romanize_line(line)).collect();
+        Self {
+            lines,
+            romanized,
+            synced,
+            source,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -146,6 +192,47 @@ pub struct Account {
     pub id: String,
     pub name: String,
     pub photo: String,
+    #[serde(default)]
+    pub page: String,
+}
+
+#[derive(Debug)]
+pub struct StreamError {
+    pub message: String,
+    pub unavailable: bool,
+}
+
+impl From<String> for StreamError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            unavailable: false,
+        }
+    }
+}
+
+fn stream_error(response: &Value) -> StreamError {
+    let status = &response["playabilityStatus"];
+    let reason = if playable(response) {
+        None
+    } else {
+        status["reason"].as_str().or(status["status"].as_str())
+    };
+    let message = reason.unwrap_or("No compatible audio stream for this track").to_owned();
+    let reason = message.trim_end_matches('.').to_ascii_lowercase();
+    let unavailable = matches!(status["status"].as_str(), Some("ERROR" | "UNPLAYABLE"))
+        && (matches!(
+            reason.as_str(),
+            "video unavailable"
+                | "this video is unavailable"
+                | "this video is private"
+                | "this is a private video"
+                | "this video has been removed"
+                | "this video is not available"
+                | "this video is not available in your country"
+                | "the uploader has not made this video available in your country"
+        ) || reason.starts_with("this video has been removed "));
+    StreamError { message, unavailable }
 }
 
 #[derive(Clone, Deserialize, PartialEq)]
@@ -178,7 +265,9 @@ pub struct Client {
     visitor: Mutex<String>,
     session: Mutex<Option<String>>,
     oauth_refresh: Mutex<()>,
-    expired: AtomicBool,
+    page: Mutex<String>,
+    expired: Mutex<Option<String>>,
+    first_unauthorized: Mutex<Option<Instant>>,
     clients: Mutex<Clients>,
     clients_checked: Mutex<Option<Instant>>,
 }
@@ -195,7 +284,9 @@ impl Client {
             visitor: Mutex::new(visitor),
             session: Mutex::new(None),
             oauth_refresh: Mutex::new(()),
-            expired: AtomicBool::new(false),
+            page: Mutex::default(),
+            expired: Mutex::new(None),
+            first_unauthorized: Mutex::default(),
             clients: Mutex::new(Clients::parse(BUNDLED_CLIENTS).expect("the bundled clients.json should be complete")),
             clients_checked: Mutex::new(None),
         }
@@ -231,7 +322,30 @@ impl Client {
     }
 
     pub fn set_session(&self, cookie: Option<String>) {
+        self.expired.lock().unwrap().take();
+        *self.first_unauthorized.lock().unwrap() = None;
         *self.session.lock().unwrap() = cookie;
+    }
+
+    pub fn act_as(&self, page: &str) {
+        *self.page.lock().unwrap() = page.to_owned();
+    }
+
+    fn rotate(&self, used: &str, set_cookies: &[&str]) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() as i64);
+        let mut session = self.session.lock().unwrap();
+        let Some(merged) = session
+            .as_deref()
+            .filter(|current| auth::same_login(current, used))
+            .and_then(|current| auth::merge_set_cookies(current, set_cookies, now))
+        else {
+            return;
+        };
+        *session = Some(merged);
+        drop(session);
+        auth::persist_rotation(used, set_cookies, now);
     }
 
     pub fn signed_in(&self) -> bool {
@@ -322,18 +436,23 @@ impl Client {
         }
     }
 
-    pub fn take_expired(&self) -> bool {
-        self.expired.swap(false, Relaxed)
+    pub fn take_expired(&self) -> Option<String> {
+        self.expired.lock().unwrap().take()
     }
 
     pub fn sign_in(&self, cookie: String) -> Result<Account, String> {
         self.set_session(Some(cookie));
+        self.act_as("");
         let account = self.account();
         if account.is_err() {
             self.set_session(None);
-            self.expired.store(false, Relaxed);
+            self.expired.lock().unwrap().take();
         }
         account
+    }
+
+    pub fn current_account(&self) -> Result<Account, String> {
+        self.account()
     }
 
     fn account(&self) -> Result<Account, String> {
@@ -352,7 +471,11 @@ impl Client {
             return Ok(account);
         }
         let used = self.session.lock().unwrap().clone().unwrap_or_default();
-        let response = self.music("account/account_menu", json!({}), &[])?;
+        let mut response = self.music("account/account_menu", json!({}), &[])?;
+        if find(&response, "activeAccountHeaderRenderer").is_none() {
+            std::thread::sleep(REJECTION_RECHECK_DELAY);
+            response = self.music("account/account_menu", json!({}), &[])?;
+        }
         let Some(header) = find(&response, "activeAccountHeaderRenderer") else {
             self.end_session(&used);
             return Err(SESSION_REJECTED.to_owned());
@@ -361,6 +484,7 @@ impl Client {
             id: String::new(),
             name: text(&header["accountName"]),
             photo: thumb(&header["accountPhoto"]),
+            page: self.page.lock().unwrap().clone(),
         })
     }
 
@@ -375,11 +499,35 @@ impl Client {
         probe.sign_in(cookie.to_owned())
     }
 
+    pub fn accounts(&self) -> Result<Vec<Account>, String> {
+        let body = json!({
+            "context": { "client": { "clientName": "WEB", "clientVersion": WEB_VERSION, "hl": LANGUAGE } },
+            "requestType": "ACCOUNTS_LIST_REQUEST_TYPE_CHANNEL_SWITCHER",
+            "callCircumstance": "SWITCHING_USERS_FULL",
+        });
+        Ok(channels(&self.music("account/accounts_list", body, &[])?))
+    }
+
+    fn judge_unauthorized(&self, cookie: &str, signal: Signal) {
+        let mut since = self.first_unauthorized.lock().unwrap();
+        let now = Instant::now();
+        match judge(*since, now, signal) {
+            Verdict::Reset => *since = None,
+            Verdict::Wait => {}
+            Verdict::Start => *since = Some(now),
+            Verdict::End => {
+                *since = None;
+                drop(since);
+                self.end_session(cookie);
+            }
+        }
+    }
+
     fn end_session(&self, rejected: &str) {
         let mut session = self.session.lock().unwrap();
         if session.as_deref() == Some(rejected) {
             *session = None;
-            self.expired.store(true, Relaxed);
+            *self.expired.lock().unwrap() = Some(rejected.to_owned());
         }
     }
 
@@ -402,21 +550,52 @@ impl Client {
         Ok(single_song_cover(&watch_page))
     }
 
-    pub fn library(&self) -> Result<Vec<Item>, String> {
+    pub fn library(&self) -> Result<LibraryParts, String> {
         if self.oauth_account() {
-            return crate::youtube_account::library(&|endpoint, query| self.youtube(endpoint, query));
+            let items = crate::youtube_account::library(&|endpoint, query| self.youtube(endpoint, query))?;
+            return Ok(vec![(LibrarySource::Playlists, Some(items))]);
         }
-        let page = self.browse("FEmusic_liked_playlists")?;
-        let saved: Vec<Item> = page
-            .sections
-            .into_iter()
-            .flat_map(|section| section.items)
-            .filter(|item| !item.is_song())
-            .collect();
-        if saved.is_empty() {
+        let sources = [
+            (LibrarySource::Playlists, "FEmusic_liked_playlists"),
+            (LibrarySource::Albums, "FEmusic_liked_albums"),
+            (LibrarySource::Artists, "FEmusic_library_corpus_artists"),
+        ];
+        let results: Vec<(LibrarySource, Result<Vec<Item>, String>)> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = sources
+                .into_iter()
+                .map(|(source, browse_id)| (source, scope.spawn(move || self.library_source(source, browse_id))))
+                .collect();
+            jobs.into_iter()
+                .map(|(source, job)| {
+                    let result = job
+                        .join()
+                        .unwrap_or_else(|_| Err("The library request stopped unexpectedly".to_owned()));
+                    (source, result)
+                })
+                .collect()
+        });
+        if results.iter().all(|(_, result)| result.is_err()) {
+            let first = results.into_iter().find_map(|(_, result)| result.err());
+            return Err(first.unwrap_or_default());
+        }
+        let parts: LibraryParts = results.into_iter().map(|(source, result)| (source, result.ok())).collect();
+        if parts.iter().all(|(_, items)| items.as_ref().is_some_and(Vec::is_empty)) {
             self.account()?;
         }
-        Ok(saved)
+        Ok(parts)
+    }
+
+    fn library_source(&self, source: LibrarySource, browse_id: &str) -> Result<Vec<Item>, String> {
+        let response = self.music("browse", json!({ "browseId": browse_id }), &[])?;
+        let mut token = continuation(&response);
+        let mut items = normalize_library_items(parse_page(&response), source);
+        for _ in 1..LIBRARY_PAGES {
+            let Some(next) = token.take() else { break };
+            let response = self.more(&next)?;
+            items.extend(normalize_library_items(parse_page(&response), source));
+            token = continuation(&response);
+        }
+        Ok(items)
     }
 
     fn feed(&self, order: usize, pages: usize, emit: &(dyn Fn(usize, Vec<Section>) + Sync)) -> Result<(), String> {
@@ -446,7 +625,7 @@ impl Client {
         let mut response = self.music("browse", json!({ "browseId": LIKED_SONGS }), &[])?;
         let mut token = tracks_continuation(&response);
         let mut songs = parse_page(&response).songs();
-        for _ in 1..LIKED_PAGES {
+        for _ in 1..TRACK_PAGES {
             let Some(next) = token else { break };
             response = self.more(&next)?;
             songs.extend(parse_page(&response).songs());
@@ -488,6 +667,8 @@ impl Client {
                                     title: format!("More like {}", seed.title),
                                     layout: Layout::Compact,
                                     items,
+                                    all: None,
+                                    brief: None,
                                 }],
                             );
                         }
@@ -495,7 +676,10 @@ impl Client {
                     })
                 })
                 .collect();
-            let explore = scope.spawn(move || self.browse("FEmusic_explore").map(|page| emit(explore_order, page.sections)));
+            let explore = scope.spawn(move || {
+                self.browse("FEmusic_explore", &|_| {})
+                    .map(|page| emit(explore_order, page.sections))
+            });
             let home = self.feed(home_order, pages, emit);
             let finished = related.into_iter().chain([explore]).map(|task| task.join().unwrap()).chain([home]);
             let mut outcome = Err(String::new());
@@ -508,26 +692,52 @@ impl Client {
         })
     }
 
-    pub fn browse(&self, browse_id: &str) -> Result<Page, String> {
+    pub fn browse(&self, browse_id: &str, progress: &dyn Fn(&Page)) -> Result<Page, String> {
         if let Some(id) = browse_id.strip_prefix(crate::youtube_account::PLAYLIST_PREFIX) {
             return crate::youtube_account::browse(&|endpoint, query| self.youtube(endpoint, query), id);
         }
         let response = self.music("browse", json!({ "browseId": browse_id }), &[])?;
+        let mut token = tracks_continuation(&response);
         let mut page = parse_page(&response);
         if let Some(header) = &mut page.header {
             header.browse_id = browse_id.to_owned();
             header.is_artist = browse_id.starts_with("UC");
-            let (thumb, artist) = (header.thumb.clone(), header.extra.clone());
-            for item in page.sections.iter_mut().flat_map(|s| &mut s.items) {
-                if item.thumb.is_empty() {
-                    item.thumb = thumb.clone();
-                }
-                if item.subtitle.is_empty() {
-                    item.subtitle = artist.clone();
-                }
-            }
         }
+        let tracks = page.sections.iter().position(|section| section.layout == Layout::Tracks);
+        for _ in 1..TRACK_PAGES {
+            let (Some(next), Some(at)) = (token.take(), tracks) else { break };
+            page.partial = true;
+            inherit_header(&mut page);
+            progress(&page);
+            let Ok(response) = self.more(&next) else { break };
+            page.sections[at].items.extend(parse_page(&response).songs());
+            token = continuation(&response);
+        }
+        page.partial = false;
+        inherit_header(&mut page);
         Ok(page)
+    }
+
+    pub fn full_section(&self, target: &Target) -> Result<Vec<Item>, String> {
+        let mut body = json!({ "browseId": target.browse_id });
+        if !target.params.is_empty() {
+            body["params"] = json!(target.params);
+        }
+        let response = self.music("browse", body, &[])?;
+        let mut token = tracks_continuation(&response);
+        let mut items = parse_page(&response)
+            .sections
+            .into_iter()
+            .next()
+            .map(|s| s.items)
+            .unwrap_or_default();
+        for _ in 1..TRACK_PAGES {
+            let Some(next) = token.take() else { break };
+            let Ok(response) = self.more(&next) else { break };
+            items.extend(parse_page(&response).songs());
+            token = continuation(&response);
+        }
+        Ok(items)
     }
 
     pub fn search(&self, query: &str) -> Result<Page, String> {
@@ -614,27 +824,51 @@ impl Client {
     }
 
     pub fn stream(&self, video_id: &str) -> Result<Stream, String> {
-        let mut response = self.player(video_id)?;
-        if audio(&response).is_none() {
-            self.visitor.lock().unwrap().clear();
-            response = self.player(video_id)?;
-        }
-        if audio(&response).is_none() && self.refresh_clients() {
-            response = self.player(video_id)?;
-        }
-        audio(&response).ok_or_else(|| {
-            let status = &response["playabilityStatus"];
-            let reason = if playable(&response) {
-                None
-            } else {
-                status["reason"].as_str().or(status["status"].as_str())
-            };
-            reason.unwrap_or("No compatible audio stream for this track").to_owned()
-        })
+        self.stream_if_current(video_id, || true)
+            .map_err(|error| error.message)?
+            .ok_or_else(|| "Stream resolution was cancelled".to_owned())
     }
 
-    fn player(&self, video_id: &str) -> Result<Value, String> {
+    pub fn stream_if_current(&self, video_id: &str, current: impl Fn() -> bool) -> Result<Option<Stream>, StreamError> {
+        if !current() {
+            return Ok(None);
+        }
+        let Some(mut response) = self.player(video_id, &current)? else {
+            return Ok(None);
+        };
+        if audio(&response).is_none() {
+            if !current() {
+                return Ok(None);
+            }
+            self.visitor.lock().unwrap().clear();
+            let Some(retried) = self.player(video_id, &current)? else {
+                return Ok(None);
+            };
+            response = retried;
+        }
+        if audio(&response).is_none() && current() && self.refresh_clients() {
+            if !current() {
+                return Ok(None);
+            }
+            let Some(refreshed) = self.player(video_id, &current)? else {
+                return Ok(None);
+            };
+            response = refreshed;
+        }
+        if !current() {
+            return Ok(None);
+        }
+        audio(&response).map(Some).ok_or_else(|| stream_error(&response))
+    }
+
+    fn player(&self, video_id: &str, current: &impl Fn() -> bool) -> Result<Option<Value>, String> {
+        if !current() {
+            return Ok(None);
+        }
         let visitor = self.ensure_visitor()?;
+        if !current() {
+            return Ok(None);
+        }
         let (mut client, id, user_agent) = {
             let player = &self.clients.lock().unwrap().player;
             (player.client.clone(), player.id.clone(), player.user_agent.clone())
@@ -656,10 +890,12 @@ impl Client {
             .set("X-YouTube-Client-Version", &version)
             .set("X-Goog-Visitor-Id", &visitor);
         match request.send_json(body) {
-            Ok(response) => read(response),
-            Err(ureq::Error::Status(code, _)) => {
-                Ok(json!({ "playabilityStatus": { "reason": format!("YouTube answered with HTTP {code}") } }))
-            }
+            Ok(response) if current() => read(response).map(Some),
+            Ok(_) => Ok(None),
+            Err(_) if !current() => Ok(None),
+            Err(ureq::Error::Status(code, _)) => Ok(Some(
+                json!({ "playabilityStatus": { "reason": format!("YouTube answered with HTTP {code}") } }),
+            )),
             Err(error) => Err(describe(error)),
         }
     }
@@ -669,7 +905,7 @@ impl Client {
         if !known.is_empty() {
             return Ok(known);
         }
-        let body = json!({ "context": { "client": { "clientName": "WEB", "clientVersion": "2.20260707.00.00", "hl": LANGUAGE } } });
+        let body = json!({ "context": { "client": { "clientName": "WEB", "clientVersion": WEB_VERSION, "hl": LANGUAGE } } });
         let response = send(self.agent.post(VISITOR_API), body)?;
         let visitor = response["responseContext"]["visitorData"]
             .as_str()
@@ -681,7 +917,15 @@ impl Client {
 
     fn music(&self, endpoint: &str, mut body: Value, params: &[(&str, &str)]) -> Result<Value, String> {
         let version = self.clients.lock().unwrap().remix_version.clone();
-        body["context"] = json!({ "client": { "clientName": "WEB_REMIX", "clientVersion": version, "hl": LANGUAGE } });
+        let client = match body["context"]["client"].take() {
+            Value::Null => json!({ "clientName": "WEB_REMIX", "clientVersion": version, "hl": LANGUAGE }),
+            chosen => chosen,
+        };
+        body["context"] = json!({ "client": client });
+        let page = self.page.lock().unwrap().clone();
+        if !page.is_empty() {
+            body["context"]["user"] = json!({ "onBehalfOfUser": page });
+        }
         let mut request = self
             .agent
             .post(&format!("{MUSIC_API}{endpoint}?prettyPrint=false"))
@@ -701,14 +945,27 @@ impl Client {
                 .set("X-Origin", auth::ORIGIN)
                 .set("X-Goog-AuthUser", "0");
         }
-        let response = match request.send_json(body) {
-            Ok(response) => read(response)?,
+        let mut outcome = request.clone().send_json(body.clone());
+        if cookie.is_some() && is_unauthorized(&outcome) {
+            std::thread::sleep(REJECTION_RECHECK_DELAY);
+            outcome = request.send_json(body);
+        }
+        let response = match outcome {
+            Ok(response) => {
+                if let Some(used) = &cookie {
+                    self.rotate(used, &response.all("set-cookie"));
+                }
+                read(response)?
+            }
             Err(ureq::Error::Status(401, _)) if cookie.is_some() => {
-                self.end_session(&cookie.unwrap_or_default());
+                self.judge_unauthorized(&cookie.unwrap_or_default(), Signal::Rejected);
                 return Err(SESSION_REJECTED.to_owned());
             }
             Err(error) => return Err(describe(error)),
         };
+        if cookie.is_some() {
+            self.judge_unauthorized("", Signal::Accepted);
+        }
         if let Some(visitor) = response["responseContext"]["visitorData"].as_str() {
             let mut known = self.visitor.lock().unwrap();
             if known.is_empty() {
@@ -717,6 +974,34 @@ impl Client {
         }
         Ok(response)
     }
+}
+
+#[derive(Clone, Copy)]
+enum Signal {
+    Rejected,
+    Accepted,
+}
+
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Wait,
+    Start,
+    End,
+    Reset,
+}
+
+fn judge(first_rejection: Option<Instant>, now: Instant, signal: Signal) -> Verdict {
+    match (signal, first_rejection.map(|first| now.saturating_duration_since(first))) {
+        (Signal::Accepted, _) => Verdict::Reset,
+        (Signal::Rejected, Some(age)) if age >= REJECTION_STALE_AFTER => Verdict::Start,
+        (Signal::Rejected, Some(age)) if age >= REJECTION_CONFIRM_AFTER => Verdict::End,
+        (Signal::Rejected, Some(_)) => Verdict::Wait,
+        (Signal::Rejected, None) => Verdict::Start,
+    }
+}
+
+fn is_unauthorized(outcome: &Result<ureq::Response, ureq::Error>) -> bool {
+    matches!(outcome, Err(ureq::Error::Status(401, _)))
 }
 
 fn send(request: ureq::Request, body: Value) -> Result<Value, String> {
@@ -737,6 +1022,33 @@ fn find<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
     }
 }
 
+fn channels(response: &Value) -> Vec<Account> {
+    let mut found = Vec::new();
+    let mut pending = vec![response];
+    while let Some(node) = pending.pop() {
+        match node {
+            Value::Array(list) => pending.extend(list.iter().rev()),
+            Value::Object(map) if map.contains_key("accountName") => {
+                let datasync = find(node, "datasyncIdToken").and_then(|token| token["datasyncIdToken"].as_str());
+                let Some((first, owner)) = datasync.and_then(|token| token.split_once("||")) else {
+                    continue;
+                };
+                found.push(Account {
+                    id: String::new(),
+                    name: node["accountName"]["simpleText"]
+                        .as_str()
+                        .map_or_else(|| text(&node["accountName"]), str::to_owned),
+                    photo: thumb(&node["accountPhoto"]),
+                    page: if owner.is_empty() { String::new() } else { first.to_owned() },
+                });
+            }
+            Value::Object(map) => pending.extend(map.values().rev()),
+            _ => {}
+        }
+    }
+    found
+}
+
 fn timed_lyrics(response: &Value) -> Option<Lyrics> {
     let cues = find(response, "timedLyricsData")?.as_array()?;
     let lines: Vec<(u64, String)> = cues
@@ -747,11 +1059,7 @@ fn timed_lyrics(response: &Value) -> Option<Lyrics> {
         })
         .collect();
     let source = find(response, "sourceMessage").and_then(Value::as_str).unwrap_or_default();
-    (!lines.is_empty()).then(|| Lyrics {
-        lines,
-        synced: true,
-        source: source.to_owned(),
-    })
+    (!lines.is_empty()).then(|| Lyrics::new(lines, true, source.to_owned()))
 }
 
 fn lrclib_lyrics(found: &Value) -> Option<Lyrics> {
@@ -768,22 +1076,14 @@ fn lrclib_lyrics(found: &Value) -> Option<Lyrics> {
         let plain = found["plainLyrics"].as_str().unwrap_or_default();
         lines = plain.lines().map(|line| (0, line.trim().to_owned())).collect();
     }
-    (!lines.is_empty()).then(|| Lyrics {
-        lines,
-        synced,
-        source: LRCLIB_SOURCE.to_owned(),
-    })
+    (!lines.is_empty()).then(|| Lyrics::new(lines, synced, LRCLIB_SOURCE.to_owned()))
 }
 
 fn plain_lyrics(response: &Value) -> Option<Lyrics> {
     let shelf = find(response, "musicDescriptionShelfRenderer")?;
     let words = text(&shelf["description"]);
     let lines: Vec<(u64, String)> = words.lines().map(|line| (0, line.trim().to_owned())).collect();
-    (!lines.is_empty()).then(|| Lyrics {
-        lines,
-        synced: false,
-        source: text(&shelf["footer"]),
-    })
+    (!lines.is_empty()).then(|| Lyrics::new(lines, false, text(&shelf["footer"])))
 }
 
 fn single_song_cover(watch_page: &str) -> String {
@@ -813,6 +1113,19 @@ fn continuation(response: &Value) -> Option<String> {
 
 fn tracks_continuation(playlist: &Value) -> Option<String> {
     find(playlist, "musicPlaylistShelfRenderer").and_then(continuation)
+}
+
+fn inherit_header(page: &mut Page) {
+    let Some(header) = &page.header else { return };
+    let (thumb, artist) = (header.thumb.clone(), header.extra.clone());
+    for item in page.sections.iter_mut().flat_map(|s| &mut s.items) {
+        if item.thumb.is_empty() {
+            item.thumb = thumb.clone();
+        }
+        if item.subtitle.is_empty() {
+            item.subtitle = artist.clone();
+        }
+    }
 }
 
 struct Lean;
@@ -881,30 +1194,74 @@ fn playable(response: &Value) -> bool {
     response["playabilityStatus"]["status"] == "OK"
 }
 
+fn audio_content(format: &Value) -> Option<String> {
+    let query = format["url"].as_str()?.split_once('?')?.1;
+    let tags = query.split('&').find_map(|pair| pair.strip_prefix("xtags="))?;
+    let decoded = tags.replace("%3D", "=").replace("%3A", ":");
+    decoded.split(':').find_map(|tag| tag.strip_prefix("acont=")).map(str::to_owned)
+}
+
 fn audio(response: &Value) -> Option<Stream> {
     let formats = response["streamingData"]["adaptiveFormats"]
         .as_array()
         .filter(|_| playable(response))?;
-    let format = formats.iter().find(|f| f["itag"].as_u64() == Some(AAC_ITAG))?;
-    let number = |key: &str| audio_number(format, key).unwrap_or(0);
-    let aac = |f: &&Value| {
-        f["itag"].as_u64() == Some(AAC_ITAG)
-            || f["mimeType"]
+    let preferred = formats
+        .iter()
+        .filter(|format| matches!(format["itag"].as_u64(), Some(OPUS_ITAG | AAC_ITAG)) && format["url"].is_string())
+        .max_by_key(|format| {
+            let track = &format["audioTrack"];
+            let content = audio_content(format);
+            let named_original = track["displayName"]
                 .as_str()
-                .is_some_and(|mime| mime.starts_with("audio/mp4") && mime.contains("mp4a"))
+                .is_some_and(|name| name.to_lowercase().ends_with(" original"));
+            (
+                content.as_deref() == Some("original") || named_original,
+                !content.is_some_and(|kind| kind.starts_with("dubbed")),
+                track["audioIsDefault"] == true,
+            )
+        })?;
+    let find = |itag| {
+        let format = formats
+            .iter()
+            .find(|format| format["itag"].as_u64() == Some(itag) && format["audioTrack"]["id"] == preferred["audioTrack"]["id"])?;
+        let codec = if itag == OPUS_ITAG { AudioCodec::Opus } else { AudioCodec::Aac };
+        let matches_codec = |candidate: &Value| {
+            let mime = candidate["mimeType"].as_str().unwrap_or_default();
+            candidate["itag"].as_u64() == Some(itag)
+                || match codec {
+                    AudioCodec::Aac => mime.starts_with("audio/mp4") && mime.contains("mp4a"),
+                    AudioCodec::Opus => mime.starts_with("audio/webm") && mime.contains("opus"),
+                }
+        };
+        let highest = formats
+            .iter()
+            .filter(|candidate| candidate["audioTrack"]["id"] == format["audioTrack"]["id"] && matches_codec(candidate))
+            .map(audio_bitrate)
+            .try_fold(0, |max, rate| Some(max.max(rate?)));
+        let number = |key: &str| audio_number(format, key).unwrap_or(0);
+        Some(Stream {
+            url: format["url"].as_str()?.to_owned(),
+            len: number("contentLength"),
+            duration_ms: number("approxDurationMs"),
+            opus: itag == OPUS_ITAG,
+            fallback: None,
+            stats: AudioStats {
+                codec,
+                bitrate: audio_bitrate(format),
+                max_bitrate: highest,
+                sample_rate: audio_number(format, "audioSampleRate").and_then(|n| n.try_into().ok()),
+                channels: audio_number(format, "audioChannels").and_then(|n| n.try_into().ok()),
+            },
+        })
     };
-    let bitrates: Option<Vec<u64>> = formats.iter().filter(aac).map(audio_bitrate).collect();
-    Some(Stream {
-        url: format["url"].as_str()?.to_owned(),
-        len: number("contentLength"),
-        duration_ms: number("approxDurationMs"),
-        stats: AudioStats {
-            bitrate: audio_bitrate(format),
-            max_bitrate: bitrates.and_then(|rates| rates.into_iter().max()),
-            sample_rate: audio_number(format, "audioSampleRate").and_then(|n| n.try_into().ok()),
-            channels: audio_number(format, "audioChannels").and_then(|n| n.try_into().ok()),
-        },
-    })
+    let aac = find(AAC_ITAG);
+    match find(OPUS_ITAG) {
+        Some(opus) => Some(Stream {
+            fallback: aac.map(Box::new),
+            ..opus
+        }),
+        None => aac,
+    }
 }
 
 fn audio_number(format: &Value, key: &str) -> Option<u64> {
@@ -941,6 +1298,27 @@ pub fn sized(url: &str, px: u32) -> String {
 pub fn sharper(url: &str, px: u32) -> Option<String> {
     let id = url.split_once(VIDEO_FRAME_HOST)?.1.strip_prefix("/vi/")?.split('/').next()?;
     (px > LISTED_FRAME_SIDE).then(|| format!("https://{VIDEO_FRAME_HOST}/vi/{id}/{SHARP_FRAME}"))
+}
+
+fn normalize_library_items(page: Page, source: LibrarySource) -> Vec<Item> {
+    page.sections
+        .into_iter()
+        .flat_map(|section| section.items)
+        .filter(|item| !item.is_song() && !item.browse_id.is_empty() && item.browse_id != LIKED_SONGS)
+        .map(|mut item| {
+            if let Some(channel) = item.browse_id.strip_prefix("MPLA") {
+                item.browse_id = channel.to_owned();
+                item.is_artist = true;
+            }
+            if source == LibrarySource::Artists {
+                item.is_artist = true;
+            }
+            if source == LibrarySource::Albums && item.subtitle.is_empty() {
+                item.subtitle = "Album".to_owned();
+            }
+            item
+        })
+        .collect()
 }
 
 pub fn parse_page(response: &Value) -> Page {
@@ -984,6 +1362,8 @@ fn collect(node: &Value, page: &mut Page) {
                             title: String::new(),
                             layout: Layout::Tracks,
                             items: Vec::new(),
+                            all: None,
+                            brief: None,
                         });
                     }
                     page.sections.last_mut().unwrap().items.extend(item(child));
@@ -1022,7 +1402,29 @@ fn shelf(kind: &str, node: &Value) -> Section {
         }
         _ => (text(&node["title"]), Layout::Tracks),
     };
-    Section { title, layout, items }
+    let all = match kind {
+        "musicCarouselShelfRenderer" => target(
+            node,
+            "/header/musicCarouselShelfBasicHeaderRenderer/moreContentButton/buttonRenderer/navigationEndpoint",
+        ),
+        "musicShelfRenderer" => target(node, "/bottomEndpoint").or_else(|| target(node, "/title/runs/0/navigationEndpoint")),
+        _ => None,
+    };
+    Section {
+        title,
+        layout,
+        items,
+        all,
+        brief: None,
+    }
+}
+
+fn target(node: &Value, endpoint: &str) -> Option<Target> {
+    let browse = node.pointer(endpoint)?.get("browseEndpoint")?;
+    Some(Target {
+        browse_id: browse["browseId"].as_str().filter(|id| !id.is_empty())?.to_owned(),
+        params: browse["params"].as_str().unwrap_or_default().to_owned(),
+    })
 }
 
 fn card(node: &Value) -> Item {
@@ -1062,7 +1464,91 @@ fn tidy(it: &mut Item) {
     if timed && it.duration.is_empty() {
         it.duration = parts.pop().unwrap_or_default().to_owned();
     }
+    let credited;
+    if it.is_song()
+        && let Some(slot) = parts.iter().position(|part| *part != "Video")
+    {
+        let (title, featured) = clean_title(&it.title);
+        let prefix = format!("{} - ", parts[slot]).to_ascii_lowercase();
+        it.title = match title.to_ascii_lowercase().starts_with(&prefix) {
+            true if title.len() > prefix.len() => title[prefix.len()..].to_owned(),
+            _ => title,
+        };
+        let first = featured.split([',', '&']).next().unwrap_or_default().trim();
+        if !first.is_empty() && !it.subtitle.contains(first) {
+            credited = format!("{}, {featured}", parts[slot]);
+            parts[slot] = &credited;
+        }
+    }
     it.subtitle = parts.join(" • ");
+}
+
+/// Drops the "(Official Video)" style noise from a song title and returns the
+/// featured artists it named separately, so the byline can carry them.
+fn clean_title(title: &str) -> (String, String) {
+    let credit = |inner: &str| {
+        let inner = inner.trim();
+        let lower = inner.to_ascii_lowercase();
+        ["featuring ", "feat.", "feat ", "ft.", "ft "]
+            .into_iter()
+            .find(|mark| lower.starts_with(mark))
+            .map(|mark| inner[mark.len()..].trim().to_owned())
+    };
+    let noise = |inner: &str| {
+        let lower = inner.to_ascii_lowercase();
+        let tagged = ["official", "oficial", "officiel", "lyric"].iter().any(|word| lower.contains(word));
+        let words = [
+            "audio",
+            "video",
+            "music",
+            "visualizer",
+            "visualiser",
+            "hd",
+            "hq",
+            "4k",
+            "mv",
+            "clip",
+            "videoclip",
+        ];
+        let bare = !lower.trim().is_empty() && lower.split_whitespace().all(|word| words.contains(&word));
+        let kept = ["remix", "live", "version", "edit", "cover", "acoustic", "mix"]
+            .iter()
+            .any(|word| lower.contains(word));
+        (tagged || bare) && !kept
+    };
+    let (mut kept, mut featured, mut rest) = (String::new(), String::new(), title);
+    while let Some(open) = rest.find(['(', '[']) {
+        let close = if rest.as_bytes()[open] == b'(' { ')' } else { ']' };
+        let Some(length) = rest[open..].find(close) else { break };
+        let inner = &rest[open + 1..open + length];
+        kept.push_str(&rest[..open]);
+        match credit(inner) {
+            Some(names) if featured.is_empty() => featured = names,
+            Some(_) => {}
+            None if noise(inner) => {}
+            None => kept.push_str(&rest[open..=open + length]),
+        }
+        rest = &rest[open + length + 1..];
+    }
+    kept.push_str(rest);
+    let lower = kept.to_ascii_lowercase();
+    let inline = [" featuring ", " feat. ", " ft. "]
+        .into_iter()
+        .filter_map(|mark| lower.find(mark).map(|at| (at, mark.len())))
+        .min();
+    if let Some((at, length)) = inline.filter(|_| featured.is_empty()) {
+        let tail = &kept[at + length..];
+        let end = tail.find(['(', '[']).unwrap_or(tail.len());
+        featured = tail[..end].trim().to_owned();
+        kept = format!("{} {}", &kept[..at], &tail[end..]);
+    }
+    let clean = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = clean.trim_end_matches([' ', '-', '|', '–']).to_owned();
+    if clean.is_empty() {
+        (title.to_owned(), String::new())
+    } else {
+        (clean, featured)
+    }
 }
 
 fn header(node: &Value) -> Item {
@@ -1071,13 +1557,15 @@ fn header(node: &Value) -> Item {
         text(&node["secondSubtitle"]),
         text(&node["monthlyListenerCount"]),
     ];
-    Item {
+    let mut header = Item {
         title: text(&node["title"]),
         subtitle: details.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" • "),
         extra: text(&node["straplineTextOne"]),
         thumb: thumb(&node["thumbnail"]),
         ..Item::default()
-    }
+    };
+    links(&node["straplineTextOne"], "", &mut header);
+    header
 }
 
 fn item(node: &Value) -> Option<Item> {
@@ -1229,6 +1717,23 @@ mod tests {
     }
 
     #[test]
+    fn opus_and_its_aac_fallback_have_separate_quality_stats() {
+        let stream = audio(&audio_response(json!([
+            {"itag": 251, "url": "opus", "bitrate": 160000, "audioTrack": {"id": "original", "audioIsDefault": true}},
+            {"itag": 140, "url": "aac", "bitrate": 128000, "audioTrack": {"id": "original"}},
+            {"itag": 141, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 256000, "audioTrack": {"id": "original"}},
+            {"itag": 251, "url": "dub", "bitrate": 320000, "audioTrack": {"id": "dub"}}
+        ])))
+        .unwrap();
+        assert_eq!(stream.stats.codec, AudioCodec::Opus);
+        assert_eq!(stream.stats.maximum(), Some(true));
+        let fallback = stream.fallback.unwrap();
+        assert_eq!(fallback.stats.codec, AudioCodec::Aac);
+        assert_eq!(fallback.stats.max_bitrate, Some(256000));
+        assert_eq!(fallback.stats.maximum(), Some(false));
+    }
+
+    #[test]
     fn incomplete_or_zero_bitrates_cannot_verify_maximum() {
         for extra in [
             json!({"mimeType": "audio/mp4; codecs=\"mp4a.40.2\""}),
@@ -1249,15 +1754,272 @@ mod tests {
     }
 
     #[test]
+    fn original_audio_wins_over_first_listed_and_default_dubs() {
+        let response = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": { "adaptiveFormats": [
+                { "itag": OPUS_ITAG, "url": "dub-opus", "audioTrack": {
+                    "id": "bn.10", "displayName": "Bangla", "audioIsDefault": true,
+                } },
+                { "itag": AAC_ITAG, "url": "dub-aac", "audioTrack": {
+                    "id": "bn.10", "displayName": "Bangla", "audioIsDefault": true,
+                } },
+                { "itag": OPUS_ITAG, "url": "original-opus", "audioTrack": {
+                    "id": "en-US.4", "displayName": "English (US) original",
+                } },
+                { "itag": AAC_ITAG, "url": "original-aac", "audioTrack": {
+                    "id": "en-US.4", "displayName": "English (US) original",
+                } },
+            ] },
+        });
+        let selected = audio(&response).unwrap();
+        assert_eq!(selected.url, "original-opus");
+        assert_eq!(selected.fallback.unwrap().url, "original-aac");
+
+        let mut aac_only = response;
+        aac_only["streamingData"]["adaptiveFormats"].as_array_mut().unwrap().remove(2);
+        let selected = audio(&aac_only).unwrap();
+        assert_eq!(selected.url, "original-aac");
+        assert!(!selected.opus);
+        assert!(selected.fallback.is_none());
+    }
+
+    #[test]
+    fn original_audio_is_found_by_its_content_tag_in_a_multi_track_response() {
+        let format = |itag: u64, url: &str, id: &str, name: &str, default: bool| {
+            json!({ "itag": itag, "url": url, "mimeType": "audio/mp4", "audioTrack": {
+                "audioIsDefault": default, "displayName": name, "id": id,
+            } })
+        };
+        let response = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": { "adaptiveFormats": [
+                format(OPUS_ITAG, "https://host/a?xtags=acont%3Ddubbed%3Alang%3Dar", "ar.3", "Arabic", false),
+                format(AAC_ITAG, "https://host/b?xtags=acont%3Ddubbed%3Alang%3Dar", "ar.3", "Arabic", false),
+                format(OPUS_ITAG, "https://host/c?xtags=acont%3Ddubbed%3Alang%3Dtr", "tr.3", "Turkish", true),
+                format(AAC_ITAG, "https://host/d?xtags=acont%3Ddubbed%3Alang%3Dtr", "tr.3", "Turkish", true),
+                format(OPUS_ITAG, "https://host/e?xtags=acont%3Doriginal%3Alang%3Den", "en.4", "Ingilizce", false),
+                format(AAC_ITAG, "https://host/f?xtags=acont%3Doriginal%3Alang%3Den", "en.4", "Ingilizce", false),
+                { "itag": OPUS_ITAG, "url": "https://host/g?xtags=drc%3D1", "mimeType": "audio/webm" },
+            ] },
+        });
+        let selected = audio(&response).unwrap();
+        assert_eq!(selected.url, "https://host/e?xtags=acont%3Doriginal%3Alang%3Den");
+        assert_eq!(selected.fallback.unwrap().url, "https://host/f?xtags=acont%3Doriginal%3Alang%3Den");
+    }
+
+    #[test]
+    fn single_track_audio_keeps_the_first_listed_format() {
+        let response = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": { "adaptiveFormats": [
+                { "itag": AAC_ITAG, "url": "https://host/aac" },
+                { "itag": OPUS_ITAG, "url": "https://host/opus" },
+                { "itag": OPUS_ITAG, "url": "https://host/opus?xtags=drc%3D1" },
+            ] },
+        });
+        let selected = audio(&response).unwrap();
+        assert_eq!(selected.url, "https://host/opus");
+        assert_eq!(selected.fallback.unwrap().url, "https://host/aac");
+    }
+
+    #[test]
+    fn audio_fallback_never_switches_language() {
+        let response = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": { "adaptiveFormats": [
+                { "itag": AAC_ITAG, "url": "dub-aac", "audioTrack": { "id": "bn.10" } },
+                { "itag": OPUS_ITAG, "url": "original-opus", "audioTrack": {
+                    "id": "en-US.4", "displayName": "English (US) original", "audioIsDefault": true,
+                } },
+            ] },
+        });
+        let selected = audio(&response).unwrap();
+        assert_eq!(selected.url, "original-opus");
+        assert!(selected.fallback.is_none());
+    }
+
+    #[test]
+    fn audio_prefers_the_default_track_when_original_is_not_labeled() {
+        let response = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": { "adaptiveFormats": [
+                { "itag": OPUS_ITAG, "url": "alternate", "audioTrack": { "id": "fr.1", "audioIsDefault": false } },
+                { "itag": OPUS_ITAG, "url": "default", "audioTrack": { "id": "en.1", "audioIsDefault": true } },
+            ] },
+        });
+        assert_eq!(audio(&response).unwrap().url, "default");
+    }
+
+    #[test]
+    fn only_explicitly_unavailable_videos_can_be_skipped() {
+        for reason in [
+            "Video unavailable",
+            "This video is private.",
+            "This video has been removed by the uploader",
+            "The uploader has not made this video available in your country.",
+        ] {
+            let response = json!({ "playabilityStatus": { "status": "UNPLAYABLE", "reason": reason } });
+            let error = stream_error(&response);
+            assert!(error.unavailable, "{reason}");
+            assert_eq!(error.message, reason);
+        }
+        for (status, reason) in [
+            ("LOGIN_REQUIRED", "This video is private"),
+            ("LOGIN_REQUIRED", "Sign in to confirm your age"),
+            ("ERROR", "YouTube answered with HTTP 429"),
+            ("ERROR", "YouTube answered with HTTP 503"),
+            ("ERROR", "Could not reach YouTube. Check your connection."),
+            ("UNPLAYABLE", "Playback is temporarily unavailable"),
+            ("OK", "Video unavailable"),
+        ] {
+            let response = json!({ "playabilityStatus": { "status": status, "reason": reason } });
+            assert!(!stream_error(&response).unavailable, "{status}: {reason}");
+        }
+    }
+
+    #[test]
+    fn stale_stream_resolution_stops_before_network_requests() {
+        let client = Client::new(String::new());
+        assert!(client.stream_if_current("stale", || false).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_credit_names_the_artists_without_the_view_count() {
+        let song = |subtitle: &str, artist: &str| Item {
+            subtitle: subtitle.to_owned(),
+            artists: vec![(artist.to_owned(), String::new())],
+            ..Item::default()
+        };
+        assert_eq!(song("Adele fasbrasil • 5.9M views", "Adele fasbrasil").credit(), "Adele fasbrasil");
+        assert_eq!(song("Video • Prince • 12M views", "Prince").credit(), "Prince");
+        assert_eq!(song("Daft Punk • Random Access Memories", "").credit(), "Daft Punk");
+    }
+
+    #[test]
+    fn shelves_expose_where_the_full_list_lives() {
+        let song = |id: &str| json!({ "musicResponsiveListItemRenderer": { "title": { "runs": [{ "text": id }] }, "playlistItemData": { "videoId": id } } });
+        let response = json!({ "contents": [
+            { "musicShelfRenderer": {
+                "title": { "runs": [{ "text": "Songs" }] },
+                "contents": [song("a")],
+                "bottomEndpoint": { "browseEndpoint": { "browseId": "VLOLAK5uy_x" } },
+            } },
+            { "musicCarouselShelfRenderer": {
+                "header": { "musicCarouselShelfBasicHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Albums" }] },
+                    "moreContentButton": { "buttonRenderer": { "navigationEndpoint": {
+                        "browseEndpoint": { "browseId": "MPADUC123", "params": "ggMCEgA" },
+                    } } },
+                } },
+                "contents": [{ "musicTwoRowItemRenderer": { "title": { "runs": [{ "text": "One" }] }, "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_One" } } } }],
+            } },
+            { "musicCarouselShelfRenderer": {
+                "header": { "musicCarouselShelfBasicHeaderRenderer": { "title": { "runs": [{ "text": "Fans also like" }] } } },
+                "contents": [{ "musicTwoRowItemRenderer": { "title": { "runs": [{ "text": "Two" }] }, "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_Two" } } } }],
+            } },
+        ] });
+        let sections = parse_page(&response).sections;
+        let targets: Vec<_> = sections.iter().map(|s| s.all.clone()).collect();
+        let songs = Target {
+            browse_id: "VLOLAK5uy_x".into(),
+            params: String::new(),
+        };
+        let albums = Target {
+            browse_id: "MPADUC123".into(),
+            params: "ggMCEgA".into(),
+        };
+        assert_eq!(targets, vec![Some(songs), Some(albums), None]);
+    }
+
+    #[test]
+    fn prefers_opus_and_falls_back_to_aac() {
+        let format = |itag: u64| json!({ "itag": itag, "url": format!("https://x/{itag}"), "contentLength": "10" });
+        let response = |itags: &[u64]| {
+            json!({ "playabilityStatus": { "status": "OK" },
+                "streamingData": { "adaptiveFormats": itags.iter().map(|i| format(*i)).collect::<Vec<_>>() } })
+        };
+        let both = audio(&response(&[140, 251])).unwrap();
+        assert!(both.opus && both.url.ends_with("/251"));
+        assert!(both.fallback.is_some_and(|aac| !aac.opus && aac.url.ends_with("/140")));
+        let aac = audio(&response(&[140])).unwrap();
+        assert!(!aac.opus && aac.url.ends_with("/140") && aac.fallback.is_none());
+        assert!(audio(&response(&[18])).is_none());
+        let ciphered = json!({ "playabilityStatus": { "status": "OK" },
+            "streamingData": { "adaptiveFormats": [{ "itag": 251, "signatureCipher": "s=1" }, format(140)] } });
+        let ciphered = audio(&ciphered).unwrap();
+        assert!(!ciphered.opus && ciphered.fallback.is_none());
+    }
+
+    #[test]
+    fn lists_the_own_channel_and_brand_channels_from_the_switcher() {
+        let channel = |name: &str, datasync: &str| {
+            json!({ "accountItemRenderer": {
+                "accountName": { "simpleText": name },
+                "accountPhoto": { "thumbnails": [{ "url": format!("https://yt3.ggpht.com/{name}"), "width": 40 }] },
+                "serviceEndpoint": { "selectActiveIdentityEndpoint": { "supportedTokens": [
+                    { "accountStateToken": { "hasChannel": true } },
+                    { "datasyncIdToken": { "datasyncIdToken": datasync } },
+                ] } },
+            } })
+        };
+        let response = json!({ "actions": [{ "updateChannelSwitcherPageAction": { "page": { "channelSwitcherPageRenderer": {
+            "contents": [
+                { "buttonRenderer": { "text": { "runs": [{ "text": "Create a channel" }] } } },
+                channel("Own", "1036||"),
+                channel("Music", "1172||1036"),
+            ],
+        } } } }] });
+        let accounts = channels(&response);
+        let summary: Vec<(&str, &str)> = accounts.iter().map(|a| (a.name.as_str(), a.page.as_str())).collect();
+        assert_eq!(summary, [("Own", ""), ("Music", "1172")]);
+        assert_eq!(accounts[1].photo, "https://yt3.ggpht.com/Music");
+    }
+
+    #[test]
     fn ends_only_the_session_that_youtube_rejected() {
         let yt = Client::new(String::new());
         yt.set_session(Some("newer".to_owned()));
         yt.end_session("older");
-        assert!(yt.signed_in() && !yt.take_expired());
+        assert!(yt.signed_in() && yt.take_expired().is_none());
         yt.end_session("newer");
-        assert!(!yt.signed_in() && yt.take_expired());
+        assert!(!yt.signed_in() && yt.take_expired().as_deref() == Some("newer"));
         yt.end_session("");
-        assert!(!yt.take_expired());
+        assert!(yt.take_expired().is_none());
+    }
+
+    #[test]
+    fn ends_the_session_only_on_a_rejection_after_the_window() {
+        let first = Instant::now();
+        let inside = first + REJECTION_CONFIRM_AFTER / 2;
+        let after = first + REJECTION_CONFIRM_AFTER;
+        assert_eq!(judge(None, first, Signal::Rejected), Verdict::Start);
+        assert_eq!(judge(Some(first), first + REJECTION_STALE_AFTER, Signal::Rejected), Verdict::Start);
+        assert_eq!(judge(Some(first), inside, Signal::Rejected), Verdict::Wait);
+        assert_eq!(judge(Some(first), after, Signal::Rejected), Verdict::End);
+        assert_eq!(judge(Some(first), after, Signal::Accepted), Verdict::Reset);
+        assert_eq!(judge(None, after, Signal::Accepted), Verdict::Reset);
+    }
+
+    #[test]
+    fn a_new_session_forgets_earlier_rejections() {
+        let yt = Client::new(String::new());
+        yt.set_session(Some("old".to_owned()));
+        yt.end_session("old");
+        yt.judge_unauthorized("new", Signal::Rejected);
+        yt.set_session(Some("new".to_owned()));
+        assert!(yt.take_expired().is_none());
+        assert!(yt.first_unauthorized.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn only_a_401_counts_as_a_rejected_session() {
+        let status = |code| Err(ureq::Error::Status(code, ureq::Response::new(code, "status", "").unwrap()));
+        assert!(is_unauthorized(&status(401)));
+        assert!(!is_unauthorized(&status(403)));
+        assert!(!is_unauthorized(&status(500)));
+        assert!(!is_unauthorized(&status(503)));
+        assert!(!is_unauthorized(&Ok(ureq::Response::new(200, "OK", "").unwrap())));
     }
 
     #[test]
@@ -1461,6 +2223,34 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_artist_of_an_album_header_and_the_album_of_a_song_row() {
+        let config = |kind: &str, id: &str| json!({ "browseEndpoint": { "browseId": id, "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": kind } } } });
+        let node = json!({ "title": { "runs": [{ "text": "Karma" }] }, "straplineTextOne": { "runs": [
+            { "text": "Tarkan", "navigationEndpoint": config("MUSIC_PAGE_TYPE_ARTIST", "UCtarkan") }
+        ] } });
+        let parsed = header(&node);
+        assert_eq!((parsed.artist_id.as_str(), parsed.artists.len()), ("UCtarkan", 1));
+        let plain = header(&json!({ "straplineTextOne": { "runs": [{ "text": "Various Artists" }] } }));
+        assert!(plain.artist_id.is_empty() && plain.artists.is_empty());
+
+        let column = |runs: Value| json!({ "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": runs } } });
+        let row = json!({
+            "playlistItemData": { "videoId": "JJPlzNajdUs" },
+            "flexColumns": [
+                column(json!([{ "text": "Sımarık" }])),
+                column(json!([{ "text": "Tarkan", "navigationEndpoint": config("MUSIC_PAGE_TYPE_ARTIST", "UCQm-Fc8TAF3c1hJffBPjxgw") }])),
+                column(json!([{ "text": "458M plays" }])),
+                column(json!([{ "text": "Ölürüm Sana", "navigationEndpoint": config("MUSIC_PAGE_TYPE_ALBUM", "MPREb_ZanW9lnZdSG") }]))
+            ]
+        });
+        let song = item(&row).unwrap();
+        assert_eq!(
+            (song.extra.as_str(), song.album_id.as_str()),
+            ("458M plays • Ölürüm Sana", "MPREb_ZanW9lnZdSG")
+        );
+    }
+
+    #[test]
     fn parses_shelves_loose_results_and_headers() {
         let song = json!({ "musicResponsiveListItemRenderer": {
             "playlistItemData": { "videoId": "abcdefghijk" },
@@ -1488,6 +2278,7 @@ mod tests {
         ]});
         let page = parse_page(&response);
         assert_eq!(page.header.as_ref().unwrap().extra, "Tarkan");
+        assert!(page.header.as_ref().unwrap().artists.is_empty());
         assert_eq!(page.sections.len(), 2);
         assert_eq!(
             (page.sections[0].title.as_str(), page.sections[0].layout),
@@ -1505,5 +2296,120 @@ mod tests {
             ("abcdefghijk", "UCartist", "large")
         );
         assert_eq!(page.songs().len(), 2);
+    }
+
+    #[test]
+    fn strips_title_noise_and_moves_featured_artists_to_the_byline() {
+        let song = |title: &str, subtitle: &str| {
+            let mut it = Item {
+                title: title.to_owned(),
+                subtitle: subtitle.to_owned(),
+                video_id: "v".to_owned(),
+                ..Item::default()
+            };
+            tidy(&mut it);
+            (it.title, it.subtitle)
+        };
+        let pair = |title: &str, subtitle: &str| (title.to_owned(), subtitle.to_owned());
+        assert_eq!(
+            song(
+                "Get Lucky (Official Audio) (feat. Pharrell Williams & Nile Rodgers)",
+                "Video • Daft Punk • 879M views"
+            ),
+            pair("Get Lucky", "Video • Daft Punk, Pharrell Williams & Nile Rodgers • 879M views")
+        );
+        assert_eq!(
+            song("I Feel It Coming ft. Daft Punk (Official Video)", "The Weeknd • 3:58"),
+            pair("I Feel It Coming", "The Weeknd, Daft Punk")
+        );
+        assert_eq!(song("Daft Punk - Voyager [Lyrics]", "Daft Punk"), pair("Voyager", "Daft Punk"));
+        assert_eq!(
+            song("Feels (feat. Pharrell Williams)", "Calvin Harris, Pharrell Williams"),
+            pair("Feels", "Calvin Harris, Pharrell Williams")
+        );
+        assert_eq!(
+            song("Lady (Official Remix) (Live)", "Modjo"),
+            pair("Lady (Official Remix) (Live)", "Modjo")
+        );
+        assert_eq!(song("(Official Video)", "Someone"), pair("(Official Video)", "Someone"));
+        assert_eq!(song("Çağrı (Lyric Video)", "Şehinşah"), pair("Çağrı", "Şehinşah"));
+    }
+
+    #[test]
+    fn normalizes_library_items_by_source_and_skips_liked_songs_playlist() {
+        let make = |id: &str, subtitle: &str| Item {
+            title: id.to_owned(),
+            subtitle: subtitle.to_owned(),
+            browse_id: id.to_owned(),
+            ..Item::default()
+        };
+        let page = Page {
+            sections: vec![Section {
+                title: String::new(),
+                layout: Layout::Cards,
+                items: vec![make("VLLM", "Playlist"), make("MPLAUC123", "")],
+                all: None,
+                brief: None,
+            }],
+            ..Page::default()
+        };
+        let artists = normalize_library_items(page, LibrarySource::Artists);
+        assert_eq!(artists.len(), 1);
+        assert_eq!(artists[0].browse_id, "UC123");
+        assert!(artists[0].is_artist);
+
+        let albums_page = Page {
+            sections: vec![Section {
+                title: String::new(),
+                layout: Layout::Cards,
+                items: vec![make("MPREb_1", "")],
+                all: None,
+                brief: None,
+            }],
+            ..Page::default()
+        };
+        let albums = normalize_library_items(albums_page, LibrarySource::Albums);
+        assert_eq!(albums[0].subtitle, "Album");
+    }
+
+    #[test]
+    fn follows_the_grid_token_to_read_a_library_larger_than_one_page() {
+        let card = |id: &str| {
+            json!({ "musicTwoRowItemRenderer": {
+                "title": { "runs": [{ "text": id }] },
+                "navigationEndpoint": { "browseEndpoint": { "browseId": id } },
+            } })
+        };
+        let first = json!({ "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [{ "tabRenderer": { "content": {
+            "sectionListRenderer": { "contents": [{ "gridRenderer": {
+                "items": [card("VLPL1"), card("VLPL2")],
+                "continuations": [{ "nextContinuationData": { "continuation": "next-page" } }],
+            } }] },
+        } } }] } } });
+        assert_eq!(continuation(&first).as_deref(), Some("next-page"));
+        let first_ids: Vec<String> = normalize_library_items(parse_page(&first), LibrarySource::Playlists)
+            .into_iter()
+            .map(|item| item.browse_id)
+            .collect();
+        assert_eq!(first_ids, ["VLPL1", "VLPL2"]);
+
+        let last = json!({ "continuationContents": { "gridContinuation": { "items": [card("VLPL3"), card("VLLM")] } } });
+        let last_ids: Vec<String> = normalize_library_items(parse_page(&last), LibrarySource::Playlists)
+            .into_iter()
+            .map(|item| item.browse_id)
+            .collect();
+        assert_eq!(last_ids, ["VLPL3"]);
+        assert_eq!(continuation(&last), None);
+    }
+
+    #[test]
+    fn an_empty_subscriptions_page_yields_no_artists_and_no_token() {
+        let empty = json!({ "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [{ "tabRenderer": { "content": {
+            "sectionListRenderer": { "contents": [{ "itemSectionRenderer": { "contents": [{ "messageRenderer": {
+                "text": { "runs": [{ "text": "No subscriptions yet" }] },
+            } }] } }] },
+        } } }] } } });
+        assert!(normalize_library_items(parse_page(&empty), LibrarySource::Artists).is_empty());
+        assert_eq!(continuation(&empty), None);
     }
 }

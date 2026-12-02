@@ -1,7 +1,24 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioCodec {
+    #[default]
+    Aac,
+    Opus,
+}
+
+impl AudioCodec {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Aac => "AAC",
+            Self::Opus => "Opus",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AudioStats {
+    pub codec: AudioCodec,
     pub bitrate: Option<u64>,
     pub max_bitrate: Option<u64>,
     pub sample_rate: Option<u32>,
@@ -13,11 +30,11 @@ impl AudioStats {
         Some(self.bitrate? >= self.max_bitrate?)
     }
 
-    pub fn status(&self) -> &'static str {
+    pub fn status(&self) -> String {
         match self.maximum() {
-            Some(true) => "Máx. AAC",
-            Some(false) => "Hay AAC superior",
-            None => "Máxima sin verificar",
+            Some(true) => format!("Máx. {}", self.codec.label()),
+            Some(false) => format!("Hay {} superior", self.codec.label()),
+            None => "Máxima sin verificar".to_owned(),
         }
     }
 }
