@@ -172,7 +172,14 @@ pub struct SignIn {
 
 pub struct HomeEditor {
     pub order: Vec<String>,
+    initial_order: Vec<String>,
     use_default: bool,
+}
+
+impl HomeEditor {
+    pub fn changed(&self, was_default: bool) -> bool {
+        self.order != self.initial_order || (self.use_default && !was_default)
+    }
 }
 
 pub struct FolderEditor {
@@ -1741,8 +1748,10 @@ impl App {
                 if let Some(Load::Ready(page)) = self.pages.get(&Route::Home)
                     && !page.partial
                 {
+                    let order = home::titles(&page.sections);
                     self.home_editor = Some(HomeEditor {
-                        order: home::titles(&page.sections),
+                        initial_order: order.clone(),
+                        order,
                         use_default: self.saved.home_order.is_empty(),
                     });
                 }
@@ -1769,12 +1778,18 @@ impl App {
             Action::CloseHomeEditor { save } => {
                 if let Some(editor) = self.home_editor.take()
                     && save
+                    && editor.changed(self.saved.home_order.is_empty())
                 {
                     if let Some(Load::Ready(page)) = self.pages.get_mut(&Route::Home) {
                         home::arrange(&mut page.sections, &editor.order);
                     }
-                    self.saved.home_order = if editor.use_default { Vec::new() } else { editor.order };
+                    self.saved.home_order = if editor.use_default {
+                        Vec::new()
+                    } else {
+                        home::remember(&self.saved.home_order, editor.order)
+                    };
                     self.fetching_all.retain(|(route, _)| *route != Route::Home);
+                    self.notify("Orden de Inicio guardado");
                 }
             }
             Action::SignOut => self.sign_out(),

@@ -2064,7 +2064,9 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
                 && matches!(app.pages.get(&route), Some(Load::Ready(page)) if !page.partial && !page.sections.is_empty())
             {
                 let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-                if text_button(ui, row.right_center(), Id::new("edit-home"), "Editar inicio").clicked() {
+                let edit = text_button(ui, row.right_center() - vec2(10.0, 0.0), Id::new("edit-home"), "Editar inicio");
+                draw_focus(ui, &edit);
+                if edit.clicked() {
                     out.push(Action::EditHome);
                 }
             }
@@ -5215,6 +5217,7 @@ fn sign_in_dialog(app: &mut App, ctx: &egui::Context, out: &mut Vec<Action>) {
 
 fn home_editor(app: &App, ctx: &egui::Context, out: &mut Vec<Action>) {
     let Some(editor) = &app.home_editor else { return };
+    let changed = editor.changed(app.saved.home_order.is_empty());
     let frame = Frame::new()
         .fill(FLOATING)
         .stroke(Stroke::new(1.0, veil(0.1)))
@@ -5291,7 +5294,7 @@ fn home_editor(app: &App, ctx: &egui::Context, out: &mut Vec<Action>) {
                         ] {
                             let rect = Rect::from_center_size(pos2(row.right() - offset, middle), Vec2::splat(30.0));
                             ui.add_enabled_ui(target.is_some(), |ui| {
-                                if icon_button(
+                                let button = icon_button(
                                     ui,
                                     rect,
                                     id.with(name),
@@ -5299,8 +5302,9 @@ fn home_editor(app: &App, ctx: &egui::Context, out: &mut Vec<Action>) {
                                     glyph(16.0),
                                     if target.is_some() { MUTED } else { FAINT },
                                     &format!("{name} {label_text}"),
-                                )
-                                .clicked()
+                                );
+                                draw_focus(ui, &button);
+                                if button.clicked()
                                     && let Some(target) = target
                                 {
                                     out.push(Action::MoveHomeSection(at, target));
@@ -5316,41 +5320,60 @@ fn home_editor(app: &App, ctx: &egui::Context, out: &mut Vec<Action>) {
                         && let Some((to, (row, _))) = rows.iter().enumerate().min_by(|(_, (a, _)), (_, (b, _))| {
                             (a.center().y - pointer.y).abs().total_cmp(&(b.center().y - pointer.y).abs())
                         })
-                        && from != to
                     {
-                        let y = if to > from { row.bottom() + 2.0 } else { row.top() - 2.0 };
-                        ui.painter().hline(row.x_range(), y, Stroke::new(2.0, ACCENT));
-                        if rows[from].1.drag_stopped() {
-                            out.push(Action::MoveHomeSection(from, to));
+                        if from != to {
+                            let y = if to > from { row.bottom() + 2.0 } else { row.top() - 2.0 };
+                            ui.painter().hline(row.x_range(), y, Stroke::new(2.0, ACCENT));
+                            if rows[from].1.drag_stopped() {
+                                out.push(Action::MoveHomeSection(from, to));
+                            }
+                        }
+                        if rows[from].1.dragged() {
+                            let visible = ui.clip_rect();
+                            let top = (1.0 - (pointer.y - visible.top()) / 28.0).clamp(0.0, 1.0);
+                            let bottom = (1.0 - (visible.bottom() - pointer.y) / 28.0).clamp(0.0, 1.0);
+                            if top != bottom {
+                                let dt = ctx.input(|input| input.stable_dt).min(0.03);
+                                ui.scroll_with_delta(vec2(0.0, (top - bottom) * 360.0 * dt));
+                                ctx.request_repaint();
+                            }
                         }
                     }
                 });
             ui.add_space(14.0);
             let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
-            if text_button(
+            let reset = text_button(
                 ui,
                 pos2(row.left() + 140.0, row.center().y),
                 ui.id().with("reset"),
                 "Restaurar orden",
-            )
-            .clicked()
-            {
+            );
+            draw_focus(ui, &reset);
+            if reset.clicked() {
                 out.push(Action::ResetHomeOrder);
             }
-            let saved = pill(
-                ui,
-                pos2(row.right() - 112.0, row.top()),
-                ui.id().with("save"),
-                icon::CHECK,
-                "Guardar",
-                true,
-            );
+            let save_width = ui.painter().layout_no_wrap("Guardar orden".to_owned(), bold(14.0), TEXT).size().x + 62.0;
+            let saved = ui
+                .add_enabled_ui(changed, |ui| {
+                    let button = pill(
+                        ui,
+                        pos2(row.right() - save_width, row.top()),
+                        ui.id().with("save"),
+                        icon::CHECK,
+                        "Guardar orden",
+                        changed,
+                    );
+                    draw_focus(ui, &button);
+                    button
+                })
+                .inner;
             let cancelled = text_button(
                 ui,
                 pos2(saved.rect.left() - 10.0, row.center().y),
                 ui.id().with("cancel"),
                 "Cancelar",
             );
+            draw_focus(ui, &cancelled);
             (saved.clicked(), cancelled.clicked())
         });
     if modal.inner.0 || modal.inner.1 || modal.should_close() {
@@ -6125,6 +6148,13 @@ fn player_bar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Scrub {
     scrub
 }
 
+fn draw_focus(ui: &Ui, response: &Response) {
+    if response.has_focus() {
+        ui.painter()
+            .rect_stroke(response.rect.shrink(1.0), 8.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+    }
+}
+
 fn stats_switch(ui: &mut Ui, text: &str, on: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
     let hover = hover_of(ui, &response);
@@ -6144,6 +6174,7 @@ fn stats_switch(ui: &mut Ui, text: &str, on: bool) -> bool {
     let knob = pos2(egui::lerp(track.left() + 9.0..=track.right() - 9.0, lit), track.center().y);
     ui.painter().circle_filled(knob, 6.0, TEXT.lerp_to_gamma(ON_ACCENT, lit));
     response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, on, text));
+    draw_focus(ui, &response);
     point_at(&response);
     response.clicked()
 }
@@ -6204,9 +6235,6 @@ fn audio_stats(app: &App, ui: &mut Ui, out: &mut Vec<Action>, bar: Rect) -> Opti
                     None => "— canales".into(),
                 });
             }
-            if options.maximum {
-                fields.push(stats.status());
-            }
             if options.buffer {
                 fields.push(format!("Buffer {:.0}%", app.player.buffered() * 100.0));
             }
@@ -6228,12 +6256,28 @@ fn audio_stats(app: &App, ui: &mut Ui, out: &mut Vec<Action>, bar: Rect) -> Opti
             (icon::WAVEFORM, FAINT)
         }
     };
+    let quality = stats.as_ref().filter(|_| options.maximum);
+    let mut badge = fields.iter().map(String::as_str).collect::<Vec<_>>();
+    if let Some(stats) = quality {
+        badge.insert(
+            1,
+            match stats.maximum() {
+                Some(true) => "Máx.",
+                Some(false) => "Hay uno superior",
+                None => "Sin verificar",
+            },
+        );
+    }
+    let badge = badge.join(" · ");
+    if let Some(stats) = quality {
+        fields.push(stats.status());
+    }
     let text = fields.join(" · ");
     let limit = (bar.width() * 0.22).clamp(120.0, 250.0);
-    let galley = fit(ui, &text, medium(11.5), TEXT, limit - 46.0, 1);
+    let galley = fit(ui, &badge, medium(11.5), TEXT, limit - 40.0, 1);
     let rect = Rect::from_min_size(
-        pos2(bar.center().x - 138.0 - galley.size().x - 46.0, bar.top() + 31.0),
-        vec2(galley.size().x + 46.0, 28.0),
+        pos2(bar.center().x - 138.0 - galley.size().x - 40.0, bar.top() + 31.0),
+        vec2(galley.size().x + 40.0, 28.0),
     );
     let response = ui.interact(rect, Id::new("audio-stats"), Sense::click());
     let hover = hover_of(ui, &response);
@@ -6253,6 +6297,7 @@ fn audio_stats(app: &App, ui: &mut Ui, out: &mut Vec<Action>, bar: Rect) -> Opti
     );
     ui.painter()
         .galley(pos2(rect.left() + 30.0, rect.center().y - galley.size().y / 2.0), galley, TEXT);
+    draw_focus(ui, &response);
     describe(&response, &format!("Estadísticas de audio: {text}. Configurar y copiar"));
     egui::Popup::menu(&response)
         .align(egui::RectAlign::TOP_START)
@@ -6282,26 +6327,23 @@ fn audio_stats(app: &App, ui: &mut Ui, out: &mut Vec<Action>, bar: Rect) -> Opti
                     "Audio en reproducción",
                     bold(15.0),
                     TEXT,
-                    head.width() - 40.0,
+                    head.width() - 80.0,
                 );
                 let maximum = stats.as_ref().and_then(|stats| {
                     stats
                         .max_bitrate
                         .map(|rate| format!("Máxima {} anunciada: {} kbps", stats.codec.label(), (rate + 500) / 1000))
                 });
-                let copy_slot = Rect::from_center_size(pos2(head.right() - 16.0, head.center().y), Vec2::splat(32.0));
                 let copy_id = ui.id().with("copy-audio-details");
                 let now = ui.input(|input| input.time);
                 let copied = ui.data(|data| data.get_temp::<f64>(copy_id)).is_some_and(|until| until > now);
-                let copy = icon_button(
+                let copy = text_button(
                     ui,
-                    copy_slot,
+                    head.right_center() - vec2(10.0, 0.0),
                     copy_id,
-                    if copied { icon::CHECK } else { icon::COPY },
-                    glyph(16.0),
-                    if copied { rgb(0x83D9B0) } else { MUTED },
-                    if copied { "Estadísticas copiadas" } else { "Copiar estadísticas" },
+                    if copied { "Copiado" } else { "Copiar" },
                 );
+                draw_focus(ui, &copy);
                 if copy.clicked() {
                     ui.ctx()
                         .copy_text(maximum.as_ref().map_or_else(|| text.clone(), |max| format!("{text}\n{max}")));
