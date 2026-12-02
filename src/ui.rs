@@ -592,6 +592,7 @@ pub fn draw(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
     app.title_bar.paint(frame);
     paint_scrubber(ctx, &scrub);
     sign_in_dialog(app, ctx, &mut out);
+    home_editor(app, ctx, &mut out);
     folder_dialog(app, ctx, &mut out);
     tag_dialog(app, ctx, &mut out);
     notice(app, ctx, &mut out);
@@ -2058,6 +2059,14 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
             if route == Route::Library {
                 library_page(app, ui, out);
                 return;
+            }
+            if route == Route::Home
+                && matches!(app.pages.get(&route), Some(Load::Ready(page)) if !page.partial && !page.sections.is_empty())
+            {
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+                if text_button(ui, row.right_center(), Id::new("edit-home"), "Editar inicio").clicked() {
+                    out.push(Action::EditHome);
+                }
             }
             let mut cx = Cx {
                 art: &app.art,
@@ -5148,22 +5157,40 @@ fn sign_in_dialog(app: &mut App, ctx: &egui::Context, out: &mut Vec<Action>) {
             let slot = Rect::from_center_size(pos2(head.right() - 16.0, head.center().y), Vec2::splat(34.0));
             let closed = icon_button(ui, slot, Id::new("sign-in-close"), icon::X, glyph(16.0), MUTED, "Close").clicked();
             ui.add_space(8.0);
-            paragraph(ui, "Your YouTube playlists and liked videos.", sans(14.0), MUTED, 2);
-            ui.add_space(24.0);
-
-            let (row, _) = ui.allocate_exact_size(vec2(width, 42.0), Sense::hover());
-            if pill(ui, row.min, Id::new("sign-in-browser"), icon::GLOBE, "Continue in browser", true).clicked() && !sign_in.busy {
-                out.push(Action::BrowserSignIn);
-            }
-            ui.add_space(12.0);
             paragraph(
                 ui,
-                "Sign in with Google in your usual browser. Your playlists and liked videos are read-only; new likes stay on this computer.",
-                sans(13.0),
+                "Connect your YouTube Music library with a session cookie from your own account.",
+                sans(14.0),
                 MUTED,
                 3,
             );
-            ui.add_space(4.0);
+            ui.add_space(18.0);
+            let field = ui.add_enabled(
+                !sign_in.busy,
+                egui::TextEdit::singleline(&mut sign_in.cookie)
+                    .password(true)
+                    .desired_width(width)
+                    .margin(Margin::same(10))
+                    .hint_text("YouTube Music cookie"),
+            );
+            let can_sign_in = !sign_in.busy && !sign_in.cookie.trim().is_empty();
+            field.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, !sign_in.busy, "YouTube Music cookie"));
+            ui.add_space(12.0);
+            let (row, _) = ui.allocate_exact_size(vec2(width, 42.0), Sense::hover());
+            ui.add_enabled_ui(can_sign_in, |ui| {
+                if pill(ui, row.min, Id::new("sign-in-cookie"), icon::KEY, "Use this cookie", true).clicked() {
+                    out.push(Action::CookieSignIn);
+                }
+            });
+            if can_sign_in && field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                out.push(Action::CookieSignIn);
+            }
+            if sign_in.oauth_available
+                && !sign_in.busy
+                && text_button(ui, row.right_center(), Id::new("sign-in-browser"), "Use Google OAuth").clicked()
+            {
+                out.push(Action::BrowserSignIn);
+            }
 
             if !sign_in.status.is_empty() {
                 ui.add_space(18.0);
@@ -5183,6 +5210,151 @@ fn sign_in_dialog(app: &mut App, ctx: &egui::Context, out: &mut Vec<Action>) {
         });
     if modal.inner || modal.should_close() {
         out.push(Action::CloseSignIn);
+    }
+}
+
+fn home_editor(app: &App, ctx: &egui::Context, out: &mut Vec<Action>) {
+    let Some(editor) = &app.home_editor else { return };
+    let frame = Frame::new()
+        .fill(FLOATING)
+        .stroke(Stroke::new(1.0, veil(0.1)))
+        .corner_radius(18)
+        .inner_margin(Margin::same(24));
+    let modal = egui::Modal::new(Id::new("home-order-editor"))
+        .frame(frame)
+        .backdrop_color(shade(0.6))
+        .show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(RichText::new("Editar inicio").font(display(32.0)).color(TEXT));
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Arrastra las secciones o usa las flechas para cambiar el orden.")
+                    .font(sans(13.0))
+                    .color(MUTED),
+            );
+            ui.add_space(16.0);
+            let max_height = (ctx.content_rect().height() - 240.0).clamp(140.0, 365.0);
+            egui::ScrollArea::vertical()
+                .id_salt("home-order-list")
+                .max_height(max_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let mut rows = Vec::with_capacity(editor.order.len());
+                    for (at, title) in editor.order.iter().enumerate() {
+                        let label_text = match title.as_str() {
+                            crate::ytm::QUICK_PICKS => "Selección rápida",
+                            "" => "Sección sin título",
+                            title => title,
+                        };
+                        let id = ui.id().with(title);
+                        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width() - 6.0, 42.0), Sense::hover());
+                        let middle = row.center().y;
+                        let drag_rect = Rect::from_min_max(row.min, pos2(row.right() - 80.0, row.bottom()));
+                        let drag = ui.interact(drag_rect, id.with("drag"), Sense::drag());
+                        if drag.hovered() || drag.dragged() {
+                            ui.ctx().set_cursor_icon(if drag.dragged() {
+                                egui::CursorIcon::Grabbing
+                            } else {
+                                egui::CursorIcon::Grab
+                            });
+                        }
+                        ui.painter().rect_filled(
+                            row,
+                            8.0,
+                            veil(if drag.dragged() {
+                                0.14
+                            } else if drag.hovered() {
+                                0.10
+                            } else {
+                                0.05
+                            }),
+                        );
+                        ui.painter().text(
+                            pos2(row.left() + 18.0, middle),
+                            Align2::CENTER_CENTER,
+                            icon::DOTS_SIX_VERTICAL,
+                            glyph(17.0),
+                            MUTED,
+                        );
+                        label(
+                            ui,
+                            pos2(row.left() + 36.0, middle),
+                            Align2::LEFT_CENTER,
+                            label_text,
+                            medium(13.5),
+                            TEXT,
+                            drag_rect.width() - 46.0,
+                        );
+                        for (target, offset, symbol, name) in [
+                            (at.checked_sub(1), 55.0, icon::CARET_UP, "Subir"),
+                            ((at + 1 < editor.order.len()).then_some(at + 1), 22.0, icon::CARET_DOWN, "Bajar"),
+                        ] {
+                            let rect = Rect::from_center_size(pos2(row.right() - offset, middle), Vec2::splat(30.0));
+                            ui.add_enabled_ui(target.is_some(), |ui| {
+                                if icon_button(
+                                    ui,
+                                    rect,
+                                    id.with(name),
+                                    symbol,
+                                    glyph(16.0),
+                                    if target.is_some() { MUTED } else { FAINT },
+                                    &format!("{name} {label_text}"),
+                                )
+                                .clicked()
+                                    && let Some(target) = target
+                                {
+                                    out.push(Action::MoveHomeSection(at, target));
+                                }
+                            });
+                        }
+                        rows.push((row, drag));
+                        ui.add_space(5.0);
+                    }
+                    if let Some(from) = rows.iter().position(|(_, drag)| drag.dragged() || drag.drag_stopped())
+                        && let Some(pointer) = ui.ctx().pointer_interact_pos()
+                        && ui.clip_rect().contains(pointer)
+                        && let Some((to, (row, _))) = rows.iter().enumerate().min_by(|(_, (a, _)), (_, (b, _))| {
+                            (a.center().y - pointer.y).abs().total_cmp(&(b.center().y - pointer.y).abs())
+                        })
+                        && from != to
+                    {
+                        let y = if to > from { row.bottom() + 2.0 } else { row.top() - 2.0 };
+                        ui.painter().hline(row.x_range(), y, Stroke::new(2.0, ACCENT));
+                        if rows[from].1.drag_stopped() {
+                            out.push(Action::MoveHomeSection(from, to));
+                        }
+                    }
+                });
+            ui.add_space(14.0);
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+            if text_button(
+                ui,
+                pos2(row.left() + 140.0, row.center().y),
+                ui.id().with("reset"),
+                "Restaurar orden",
+            )
+            .clicked()
+            {
+                out.push(Action::ResetHomeOrder);
+            }
+            let saved = pill(
+                ui,
+                pos2(row.right() - 112.0, row.top()),
+                ui.id().with("save"),
+                icon::CHECK,
+                "Guardar",
+                true,
+            );
+            let cancelled = text_button(
+                ui,
+                pos2(saved.rect.left() - 10.0, row.center().y),
+                ui.id().with("cancel"),
+                "Cancelar",
+            );
+            (saved.clicked(), cancelled.clicked())
+        });
+    if modal.inner.0 || modal.inner.1 || modal.should_close() {
+        out.push(Action::CloseHomeEditor { save: modal.inner.0 });
     }
 }
 
@@ -6058,7 +6230,7 @@ fn audio_stats(app: &App, ui: &mut Ui, out: &mut Vec<Action>, bar: Rect) -> Opti
     };
     let text = fields.join(" · ");
     let limit = (bar.width() * 0.22).clamp(120.0, 250.0);
-    let galley = fit(ui, &text, medium(11.5), color, limit - 46.0, 1);
+    let galley = fit(ui, &text, medium(11.5), TEXT, limit - 46.0, 1);
     let rect = Rect::from_min_size(
         pos2(bar.center().x - 138.0 - galley.size().x - 46.0, bar.top() + 31.0),
         vec2(galley.size().x + 46.0, 28.0),
@@ -6080,7 +6252,7 @@ fn audio_stats(app: &App, ui: &mut Ui, out: &mut Vec<Action>, bar: Rect) -> Opti
         color,
     );
     ui.painter()
-        .galley(pos2(rect.left() + 30.0, rect.center().y - galley.size().y / 2.0), galley, color);
+        .galley(pos2(rect.left() + 30.0, rect.center().y - galley.size().y / 2.0), galley, TEXT);
     describe(&response, &format!("Estadísticas de audio: {text}. Configurar y copiar"));
     egui::Popup::menu(&response)
         .align(egui::RectAlign::TOP_START)
@@ -6100,71 +6272,73 @@ fn audio_stats(app: &App, ui: &mut Ui, out: &mut Vec<Action>, bar: Rect) -> Opti
         )
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            ui.set_width(288.0);
+            ui.set_width(296.0);
             ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
-                ui.add(egui::Label::new(RichText::new("Audio en reproducción").font(bold(15.0)).color(TEXT)).selectable(true));
-                ui.add_space(14.0);
+                let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+                label(
+                    ui,
+                    head.left_center(),
+                    Align2::LEFT_CENTER,
+                    "Audio en reproducción",
+                    bold(15.0),
+                    TEXT,
+                    head.width() - 40.0,
+                );
+                let maximum = stats.as_ref().and_then(|stats| {
+                    stats
+                        .max_bitrate
+                        .map(|rate| format!("Máxima {} anunciada: {} kbps", stats.codec.label(), (rate + 500) / 1000))
+                });
+                let copy_slot = Rect::from_center_size(pos2(head.right() - 16.0, head.center().y), Vec2::splat(32.0));
+                let copy_id = ui.id().with("copy-audio-details");
+                let now = ui.input(|input| input.time);
+                let copied = ui.data(|data| data.get_temp::<f64>(copy_id)).is_some_and(|until| until > now);
+                let copy = icon_button(
+                    ui,
+                    copy_slot,
+                    copy_id,
+                    if copied { icon::CHECK } else { icon::COPY },
+                    glyph(16.0),
+                    if copied { rgb(0x83D9B0) } else { MUTED },
+                    if copied { "Estadísticas copiadas" } else { "Copiar estadísticas" },
+                );
+                if copy.clicked() {
+                    ui.ctx()
+                        .copy_text(maximum.as_ref().map_or_else(|| text.clone(), |max| format!("{text}\n{max}")));
+                    ui.data_mut(|data| data.insert_temp(copy_id, now + 1.5));
+                    ui.ctx().request_repaint_after(Duration::from_millis(1500));
+                }
+                ui.add_space(10.0);
                 Frame::new()
-                    .fill(color.gamma_multiply(0.06))
+                    .fill(veil(0.055))
                     .corner_radius(10)
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
-                        ui.set_width(264.0);
+                        ui.set_width(272.0);
                         ui.add(
-                            egui::Label::new(RichText::new(&text).font(medium(13.0)).color(color))
+                            egui::Label::new(RichText::new(&text).font(medium(13.5)).color(TEXT))
                                 .wrap()
                                 .selectable(true),
                         );
-                        ui.add_space(6.0);
-                        let highest = stats
-                            .as_ref()
-                            .and_then(|stats| stats.max_bitrate)
-                            .map_or("sin verificar".into(), |n| format!("{} kbps", (n + 500) / 1000));
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(match &stats {
-                                    Some(stats) => format!("Máxima {} anunciada: {highest}", stats.codec.label()),
-                                    None => "Máxima sin verificar".to_owned(),
-                                })
-                                .font(sans(12.0))
-                                .color(MUTED),
-                            )
-                            .wrap()
-                            .selectable(true),
-                        );
+                        if let Some(max) = &maximum {
+                            ui.add_space(8.0);
+                            ui.add(
+                                egui::Label::new(RichText::new(max).font(sans(12.0)).color(color))
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                        }
                     });
-                ui.add_space(12.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("Según la respuesta de YouTube. No compara otros códecs ni calidad Premium.")
-                            .font(sans(12.0))
-                            .color(MUTED),
-                    )
-                    .wrap(),
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(if stats.is_some() {
+                        "La comparación solo incluye el mismo códec y pista."
+                    } else {
+                        "Reproduce una pista para ver sus datos."
+                    })
+                    .font(sans(12.0))
+                    .color(MUTED),
                 );
-                ui.add_space(8.0);
-                let (row, copy) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
-                ui.painter().rect_filled(row, 8.0, veil(0.04 + 0.04 * hover_of(ui, &copy)));
-                ui.painter().text(
-                    pos2(row.left() + 20.0, row.center().y),
-                    Align2::CENTER_CENTER,
-                    icon::COPY,
-                    glyph(16.0),
-                    MUTED,
-                );
-                label(
-                    ui,
-                    pos2(row.left() + 40.0, row.center().y),
-                    Align2::LEFT_CENTER,
-                    "Copiar estadísticas",
-                    medium(13.0),
-                    TEXT,
-                    row.width() - 52.0,
-                );
-                describe(&copy, "Copiar estadísticas");
-                if copy.clicked() {
-                    ui.ctx().copy_text(text.clone());
-                }
                 stats_divider(ui);
                 stats_options(app, ui, out);
             });

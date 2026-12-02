@@ -4,6 +4,7 @@ mod app;
 mod art;
 mod auth;
 mod discord;
+mod home;
 mod hotkeys;
 mod library;
 mod media;

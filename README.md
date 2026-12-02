@@ -8,7 +8,8 @@ Fork de [yigitbozyaka/tubefast](https://github.com/yigitbozyaka/tubefast) con un
 - La información acompaña al stream en caché y se reinicia al cambiar de pista; una precarga no sustituye las estadísticas del audio actual.
 - El reproductor de la versión 0.12.0 usa Opus cuando está disponible y recurre a AAC cuando hace falta. El indicador compara los formatos que YouTube anuncia para esa pista y ese códec en la respuesta de reproducción. Esa consulta es anónima y no sirve para certificar la calidad máxima de Premium.
 - Usa el nombre **Tubefast Stats** y datos separados (`tubefast-stats`) para convivir con el original. El actualizador apunta a este fork.
-- **Acceso con Google OAuth:** conserva el panel original y abre el navegador predeterminado desde **Continue in browser**. La API oficial permite importar tus playlists propias y vídeos con Me gusta. No requiere extensiones ni copiar cookies. **El propietario del fork debe registrar el cliente OAuth antes de activar el acceso:** [configuración y límites](OAUTH.es.md). Esta integración no proporciona el inicio personalizado ni toda la biblioteca de YouTube Music; los nuevos favoritos se guardan localmente.
+- **Editar inicio:** arrastra secciones o muévelas con las flechas. Puedes ordenar Selección rápida, guardar tus cambios o restaurar el orden original. El ajuste queda guardado en tu perfil de Tubefast.
+- **Acceso a la cuenta:** **Sign in → Use this cookie** recupera el modo manual del original. Verifica la sesión con YouTube Music y admite su biblioteca e inicio personalizados. Google OAuth sigue disponible cuando el cliente está configurado. [Configuración de OAuth](OAUTH.es.md).
 
 Revisión de autenticación y límites: [AUTH-REVIEW.es.md](AUTH-REVIEW.es.md).
 
@@ -76,7 +77,7 @@ Numbers are from the release build on Windows 11. Memory is the working set a fe
 | **Media overlay** | With **Global hotkeys** turned on in Settings, press `Ctrl` + `Alt` + `O` (changeable there) to open an always on top overlay with the current song, playback controls and the next songs in the queue. It does not take focus from your game. Opacity, position, playback controls and next up can each be changed or hidden in Settings. It works over windowed and borderless games, not exclusive fullscreen. On Linux it works on X11 and on Wayland desktops that support the layer shell protocol (KDE Plasma, Hyprland and sway do), where the key is chosen in the system settings like the other hotkeys. GNOME does not support it, so Settings says it is not available there. |
 | **Minimize to tray** | Turn on **Minimize to tray on close** under Settings > Window and closing the window sends Tubefast to the tray. Music keeps playing and global hotkeys keep working. Left click the tray icon to bring it back, right click for Show and Quit. On Linux the tray needs a StatusNotifierItem host, which KDE Plasma has built in; GNOME needs the AppIndicator extension. On Wayland the window is minimized instead of hidden, and the tray menu may not be able to bring it back. |
 | **Discord status** | Turn on **Show on Discord** in Settings (the gear at the bottom of the sidebar) and your Discord profile shows the song you are listening to, with its artist, cover and progress. The same section picks what the short status next to your name says: Tubefast, the artist, the song or a text of your own. It is off until you turn it on. |
-| **A home feed that knows you** | The OAuth build uses the local listening history for its feed. Official YouTube playlists and liked videos are imported into the library. The full YouTube Music personal feed is not exposed by this API. |
+| **A home feed that knows you** | Signed out or connected through OAuth, the feed uses local listening history. A YouTube Music session brings your personal feed. Use **Editar inicio** to place Quick picks and other shelves where you want them. |
 | **Your library, kept locally** | Liked songs, listening history and saved albums, playlists and artists live on your computer. |
 | **A library page and a sidebar you arrange** | **Library** lists your playlists, albums, artists, liked songs and folders as a grid or a list, with search, sorting and tags you add yourself. The sidebar shows either everything you saved or only what you pin to it, which you can reorder by dragging, group into colored folders, filter, make compact or shrink to an icon rail with the button in its top corner or `Ctrl` + `B`. Drag the right edge to resize it, double-click the edge to reset. Right-click an item for pin, move, folder and tag actions. |
 | **Real covers, clean titles** | Music videos show the album cover of the song instead of a video frame whenever YouTube knows which song it is. Titles drop "(Official Audio)", "[Lyrics]" and the like, and a featured artist moves to the artist line. |
@@ -138,17 +139,11 @@ Windows and macOS are the platforms it is used on most. On macOS and Linux the s
 
 ## Signing in
 
-Search and playback work without an account. Once the fork owner configures its Google Cloud Desktop OAuth client, click **Sign in** at the bottom of the sidebar:
+Search and playback work without an account. Open **Sign in** at the bottom of the sidebar and choose **Use this cookie** to verify a session from your own YouTube Music account. The input masks the cookie and clears it when submitted. Tubefast never reads the browser's profile. Keep session cookies private because they grant account access.
 
-- Choose **Continue in browser**. Google opens in the system's default browser, where you select an account and grant YouTube read access.
-- Return to Tubefast: the authorization completes automatically through a temporary localhost callback. Closing the dialog cancels the connection; an old attempt cannot connect another account.
-- Your own YouTube playlists, including private ones, and your most recent liked videos are imported through the official Data API. Likes changed in Tubefast are local and survive reloading. The API does not expose the complete Music library or personalized Music feed.
+**Use Google OAuth** appears when the fork's Google Cloud Desktop OAuth client is configured. It opens Google's consent page in your default browser and imports playlists you own and recent liked videos with read access. The official API covers part of the library. Likes changed in Tubefast while connected through OAuth stay on this computer. [OAuth setup](OAUTH.es.md).
 
-No extension, cookie copying, browser debugging port or controlled browser is used. See [OAuth setup](OAUTH.es.md) for the one-time publisher configuration and Google verification requirements. Builds without a configured client show an explicit setup error instead of pretending to connect. See the [authentication review](AUTH-REVIEW.es.md) for verification and security limits.
-
-Google may offer a passkey from your iPhone; Tubefast does not create its own Google QR code.
-
-OAuth access and refresh tokens are stored in your user profile, encrypted with your Windows account (DPAPI) or, on macOS and Linux, in a file created with user-only permissions. Tokens go only to Google's fixed HTTPS token and YouTube Data API endpoints. Sign out removes the local token copy; revoke the grant from your Google account to remove Google's authorization as well. Existing cookie sessions remain readable for compatibility, but the app no longer imports browser cookies.
+Session credentials are stored in your user profile, encrypted with your Windows account (DPAPI) or, on macOS and Linux, in a file created with user-only permissions. Sign out removes the local credential. [Authentication review](AUTH-REVIEW.es.md).
 
 ## Shortcuts
 

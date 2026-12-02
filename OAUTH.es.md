@@ -10,7 +10,7 @@ Se hace una vez para el proyecto, no una vez por usuario:
 2. En **Google Auth Platform**, configura el nombre **Tubefast Stats**, contacto y audiencia. Para la primera prueba usa el modo de pruebas y añade tu cuenta como usuario de prueba.
 3. Solicita solamente `https://www.googleapis.com/auth/youtube.readonly` en los permisos de datos.
 4. Crea un cliente OAuth de tipo **Desktop app / Aplicación de escritorio** y descarga su JSON. Un cliente web, Android o de TV no sirve para este flujo.
-5. Guarda el JSON descargado como **oauth-client.json**, junto a **tubefast.exe**. Conserva el objeto `installed` tal como viene de Google. Reinicia la app y pulsa **Sign in → Continue in browser**.
+5. Guarda el JSON descargado como **oauth-client.json**, junto a **tubefast.exe**. Conserva el objeto `installed` tal como viene de Google. Reinicia la app y pulsa **Sign in → Use Google OAuth**. En la v6 original, el botón se llama **Continue in browser**.
 
 La app abrirá el navegador predeterminado, Google pedirá permiso y la conexión terminará automáticamente al volver a Tubefast. No se necesitan cookies ni contraseñas dentro del programa. Si Google ofrece una clave de acceso con iPhone/Face ID, puedes usarla en su página.
 

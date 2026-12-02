@@ -1,5 +1,7 @@
 # Autenticación de Tubefast Stats — versión 6
 
+La revisión histórica a continuación corresponde a la v6 original. La versión basada en Tubefast 0.12.0 con editor de Inicio también acepta de forma manual una cookie proporcionada por el usuario. Se valida con YouTube Music y se persiste con la misma protección que el original. OAuth queda disponible cuando el cliente está configurado.
+
 Revisión del 31 de octubre de 2026. La extensión fue descartada y retirada del código activo; no se instaló en el navegador del usuario. La alternativa implementada es OAuth oficial de escritorio. **Aún requiere registrar el cliente de este fork en Google Cloud y probar una autorización real.** Instrucciones: [OAUTH.es.md](OAUTH.es.md).
 
 ## Qué ocurrió con el método original

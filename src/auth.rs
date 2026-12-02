@@ -17,6 +17,31 @@ fn sapisid(cookie: &str) -> Option<&str> {
     pair_value(cookie, "__Secure-3PAPISID").or_else(|| pair_value(cookie, "SAPISID"))
 }
 
+pub fn clean_cookie(pasted: &str) -> Result<String, String> {
+    let raw = pasted.trim();
+    let raw = match raw.split_once(':') {
+        Some((name, value)) if name.eq_ignore_ascii_case("cookie") => value.trim(),
+        _ => raw,
+    };
+    if raw.len() > 32_768 || !raw.is_ascii() || raw.chars().any(char::is_control) {
+        return Err("Paste the Cookie value on a single line.".to_owned());
+    }
+    let cookie = raw
+        .split(';')
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if sapisid(&cookie).is_none_or(str::is_empty)
+        || ["__Secure-3PSID", "__Secure-1PSID"]
+            .iter()
+            .all(|name| pair_value(&cookie, name).is_none_or(str::is_empty))
+    {
+        return Err("This cookie does not contain a complete YouTube Music sign-in.".to_owned());
+    }
+    Ok(cookie)
+}
+
 pub fn same_login(first: &str, second: &str) -> bool {
     sapisid(first).is_some() && sapisid(first) == sapisid(second)
 }
@@ -271,6 +296,14 @@ fn seal(data: &[u8], _protect: bool) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_a_complete_local_session_and_rejects_multiline_headers() {
+        let cookie = "SAPISID=example; __Secure-3PSID=example";
+        assert_eq!(clean_cookie(&format!("Cookie: {cookie}")).unwrap(), cookie);
+        assert!(clean_cookie("SAPISID=example").is_err());
+        assert!(clean_cookie(&format!("{cookie}\r\nX-Other: example")).is_err());
+    }
 
     #[test]
     fn signs_requests_the_way_youtube_expects() {

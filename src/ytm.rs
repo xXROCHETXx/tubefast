@@ -488,7 +488,7 @@ impl Client {
         })
     }
 
-    pub fn verify_session(&self, cookie: &str) -> Result<Account, String> {
+    pub fn verify_session(&self, credential: String) -> Result<(Account, String), String> {
         let mut probe = Self::new(self.visitor());
         probe.agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(5))
@@ -496,7 +496,9 @@ impl Client {
             .user_agent(WEB_UA)
             .build();
         *probe.clients.lock().unwrap() = self.clients.lock().unwrap().clone();
-        probe.sign_in(cookie.to_owned())
+        let account = probe.sign_in(credential)?;
+        let verified = probe.session.lock().unwrap().take().ok_or(SESSION_REJECTED)?;
+        Ok((account, verified))
     }
 
     pub fn accounts(&self) -> Result<Vec<Account>, String> {

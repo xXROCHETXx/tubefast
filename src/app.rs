@@ -1,6 +1,7 @@
 use crate::art::Art;
 use crate::auth;
 use crate::discord::{Discord, Headline};
+use crate::home;
 use crate::hotkeys::{self, Combo, Command, Hotkeys};
 use crate::library::{
     self, Catalog, DropTarget, ItemKind, LibrarySort, LibraryTab, LibraryView, SidebarLayout, SidebarMode, SidebarSlot,
@@ -14,7 +15,7 @@ use crate::tray::{self, Closing, Tray};
 use crate::ui;
 use crate::update::{self, LATEST_RELEASE, Plan};
 use crate::wake;
-use crate::ytm::{Account, Client, Item, LibraryParts, LibrarySource, Lyrics, Page, QUICK_PICKS, Section, Target, VIDEO_FRAME_HOST};
+use crate::ytm::{Account, Client, Item, LibraryParts, LibrarySource, Lyrics, Page, Section, Target, VIDEO_FRAME_HOST};
 use crate::{APP_NAME, VERSION};
 use eframe::egui::{self, Key, Modifiers, PointerButton};
 use serde::{Deserialize, Serialize};
@@ -102,6 +103,7 @@ pub struct Saved {
     pub discord_headline: Headline,
     pub discord_name: String,
     pub stats: crate::stats::StatsOptions,
+    pub home_order: Vec<String>,
     pub hotkeys: bool,
     pub hide_on_close: bool,
     #[serde(deserialize_with = "hotkeys::padded_combos")]
@@ -164,6 +166,13 @@ impl Covers {
 pub struct SignIn {
     pub busy: bool,
     pub status: String,
+    pub cookie: String,
+    pub oauth_available: bool,
+}
+
+pub struct HomeEditor {
+    pub order: Vec<String>,
+    use_default: bool,
 }
 
 pub struct FolderEditor {
@@ -235,6 +244,7 @@ impl Default for Saved {
             discord_headline: Headline::App,
             discord_name: String::new(),
             stats: crate::stats::StatsOptions::default(),
+            home_order: Vec::new(),
             hotkeys: false,
             hide_on_close: false,
             hotkey_combos: hotkeys::standard_combos(),
@@ -337,6 +347,13 @@ pub enum Action {
     OpenSignIn,
     CloseSignIn,
     BrowserSignIn,
+    CookieSignIn,
+    EditHome,
+    MoveHomeSection(usize, usize),
+    ResetHomeOrder,
+    CloseHomeEditor {
+        save: bool,
+    },
     SignOut,
     SwitchAccount(Account),
     Undo,
@@ -436,6 +453,7 @@ pub struct App {
     speaker: Speaker,
     synced: u64,
     pub sign_in: Option<SignIn>,
+    pub home_editor: Option<HomeEditor>,
     pub folder_editor: Option<FolderEditor>,
     pub tag_editor: Option<TagEditor>,
     pub sidebar_filter: String,
@@ -541,6 +559,7 @@ impl App {
             sender,
             autoplay: query.clone().filter(|_| autoplay),
             home_parts: Vec::new(),
+            home_editor: None,
             home_load: 0,
             geometry: cc.storage.and_then(|storage| storage.get_string(WINDOW_KEY)),
             sign_in_generation: 0,
@@ -807,10 +826,24 @@ impl App {
         self.restore_account();
     }
 
-    fn start_sign_in(&mut self) {
-        if self.sign_in.as_ref().is_none_or(|sign_in| sign_in.busy) {
+    fn start_sign_in(&mut self, manual: bool) {
+        let Some(sign_in) = self.sign_in.as_mut().filter(|sign_in| !sign_in.busy) else {
             return;
-        }
+        };
+        let cookie = if manual {
+            match auth::clean_cookie(&sign_in.cookie) {
+                Ok(cookie) => {
+                    sign_in.cookie.clear();
+                    Some(cookie)
+                }
+                Err(message) => {
+                    sign_in.status = message;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         self.cancel_sign_in.store(true, Relaxed);
         self.cancel_sign_in = Arc::default();
         self.sign_in_generation += 1;
@@ -818,16 +851,24 @@ impl App {
         let cancel = self.cancel_sign_in.clone();
         if let Some(sign_in) = &mut self.sign_in {
             sign_in.busy = true;
-            sign_in.status = "Continue in your browser. After you approve Google access, return here.".to_owned();
+            sign_in.status = if manual {
+                "Checking your YouTube Music session…"
+            } else {
+                "Approve Google access in your browser, then return here."
+            }
+            .to_owned();
         }
         self.sign_in_workers.retain(|worker| !worker.is_finished());
         let (yt, sender, ctx) = (self.yt.clone(), self.sender.clone(), self.ctx.clone());
         self.sign_in_workers.push(std::thread::spawn(move || {
-            let signed = crate::oauth::sign_in(&cancel, |url| {
-                let _ = sender.send(Event::SignInBrowser(generation, url));
-                ctx.request_repaint();
-            })
-            .and_then(|credential| yt.verify_session(&credential).map(|account| (account, credential)));
+            let signed = match cookie {
+                Some(cookie) => Ok(cookie),
+                None => crate::oauth::sign_in(&cancel, |url| {
+                    let _ = sender.send(Event::SignInBrowser(generation, url));
+                    ctx.request_repaint();
+                }),
+            }
+            .and_then(|credential| yt.verify_session(credential));
             let _ = sender.send(Event::SignedIn {
                 generation,
                 result: signed,
@@ -855,9 +896,7 @@ impl App {
 
     fn home_page(&self, partial: bool) -> Page {
         let mut sections: Vec<Section> = self.home_parts.iter().flat_map(|(_, sections)| sections.iter().cloned()).collect();
-        if let Some(at) = sections.iter().position(|section| section.title == QUICK_PICKS) {
-            sections[..=at].rotate_right(1);
-        }
+        home::arrange(&mut sections, &self.saved.home_order);
         Page {
             header: None,
             sections,
@@ -1685,13 +1724,59 @@ impl App {
             Action::QueueWidth(width) => self.saved.queue_width = usable_queue_width(width),
             Action::ToggleShuffle => playback.toggle_shuffle(),
             Action::CycleRepeat => playback.cycle_repeat(),
-            Action::OpenSignIn => self.sign_in = Some(SignIn::default()),
+            Action::OpenSignIn => {
+                self.sign_in = Some(SignIn {
+                    oauth_available: crate::oauth::configured(),
+                    ..Default::default()
+                })
+            }
             Action::CloseSignIn => {
                 self.cancel_sign_in.store(true, Relaxed);
                 self.sign_in_generation += 1;
                 self.sign_in = None;
             }
-            Action::BrowserSignIn => self.start_sign_in(),
+            Action::BrowserSignIn => self.start_sign_in(false),
+            Action::CookieSignIn => self.start_sign_in(true),
+            Action::EditHome => {
+                if let Some(Load::Ready(page)) = self.pages.get(&Route::Home)
+                    && !page.partial
+                {
+                    self.home_editor = Some(HomeEditor {
+                        order: home::titles(&page.sections),
+                        use_default: self.saved.home_order.is_empty(),
+                    });
+                }
+            }
+            Action::MoveHomeSection(from, to) => {
+                if let Some(editor) = &mut self.home_editor
+                    && from != to
+                    && from < editor.order.len()
+                    && to < editor.order.len()
+                {
+                    let title = editor.order.remove(from);
+                    editor.order.insert(to, title);
+                    editor.use_default = false;
+                }
+            }
+            Action::ResetHomeOrder => {
+                let mut sections: Vec<_> = self.home_parts.iter().flat_map(|(_, sections)| sections.iter().cloned()).collect();
+                home::arrange(&mut sections, &[]);
+                if let Some(editor) = &mut self.home_editor {
+                    editor.order = home::titles(&sections);
+                    editor.use_default = true;
+                }
+            }
+            Action::CloseHomeEditor { save } => {
+                if let Some(editor) = self.home_editor.take()
+                    && save
+                {
+                    if let Some(Load::Ready(page)) = self.pages.get_mut(&Route::Home) {
+                        home::arrange(&mut page.sections, &editor.order);
+                    }
+                    self.saved.home_order = if editor.use_default { Vec::new() } else { editor.order };
+                    self.fetching_all.retain(|(route, _)| *route != Route::Home);
+                }
+            }
             Action::SignOut => self.sign_out(),
             Action::SwitchAccount(account) => {
                 self.yt.act_as(&account.page);

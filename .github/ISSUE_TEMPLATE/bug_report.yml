@@ -35,7 +35,7 @@ body:
     id: signed-in
     attributes:
       label: Were you signed in?
-      options: ["No", "Yes, with Google OAuth", "Yes, with a saved session from an older build"]
+      options: ["No", "Yes, with the original YouTube Music session", "Yes, with Google OAuth"]
   - type: textarea
     id: selftest
     attributes:

@@ -65,6 +65,10 @@ fn configuration_error() -> String {
     "OAuth needs setup by the fork owner: register a Google Cloud Desktop client and place oauth-client.json beside the app. See OAUTH.es.md.".to_owned()
 }
 
+pub fn configured() -> bool {
+    Client::load().is_ok()
+}
+
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
